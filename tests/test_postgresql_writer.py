@@ -54,6 +54,47 @@ def dsn(pg_dsn):
 
 @pytest.mark.integration
 class TestPostgreSQLWriter:
+    @pytest.mark.parametrize(
+        ("query", "env"),
+        [
+            ("", {}),
+            ("?client_encoding=LATIN1", {}),
+            ("", {"PGCLIENTENCODING": "LATIN1"}),
+            ("?options=-c%20client_encoding%3DLATIN1", {}),
+            ("", {"PGOPTIONS": "-c client_encoding=LATIN1"}),
+        ],
+        ids=["utf8", "dsn", "PGCLIENTENCODING", "options", "PGOPTIONS"],
+    )
+    @pytest.mark.parametrize("write_workers", [1, 2])
+    def test_client_encoding_preserves_utf8(
+        self, dsn, entity, env, monkeypatch, pg_dsn, query, tmp_path, write_workers
+    ):
+        """COPY receives UTF-8 bytes for scalar, array and child-table values (#322)."""
+        import psycopg
+
+        path = tmp_path / "artists.xml"
+        path.write_text(
+            "<artist><id>1</id><name>Björk</name><urls><url>東京</url><url/></urls>"
+            '<aliases><name id="2">Ä</name></aliases></artist>',
+            encoding="utf-8",
+        )
+        with psycopg.connect(dsn, autocommit=True, client_encoding="UTF8") as conn:
+            row = conn.execute("SELECT current_schema()").fetchone()
+            assert row is not None
+            for key, value in env.items():
+                monkeypatch.setenv(key, value)
+            _load(
+                pg_dsn + query,
+                entity,
+                parse_file(path, "artists"),
+                schema=row[0],
+                write_workers=write_workers,
+            )
+            assert conn.execute(
+                "SELECT a.name, a.urls, b.name FROM artists a "
+                "JOIN artist_aliases b ON a.id = b.artist_id"
+            ).fetchall() == [("Björk", ["東京", ""], "Ä")]
+
     def test_full_lifecycle(self, pg_dsn, entity, ipc_dict):
         from discogskit.writers.postgresql import PostgreSQLWriter
 
@@ -421,6 +462,41 @@ class TestOverwriteSafety:
         with pytest.raises(OutputExistsError, match="--overwrite"):
             _load(dsn, entity, ipc_dict, overwrite=False)
 
+    def test_incompatible_client_encoding_leaves_tables_untouched(
+        self, dsn, entity, ipc_dict, monkeypatch
+    ):
+        """A second writer whose session ignored client_encoding must stop setup before DROP."""
+        import adbc_driver_postgresql.dbapi as adbc_pg
+        import psycopg
+
+        from discogskit.writers.postgresql import PostgreSQLWriter
+
+        _load(dsn, entity, ipc_dict)
+        real_connect = adbc_pg.connect
+        opened = []
+
+        def change_second_encoding(*args, **kwargs):
+            conn = real_connect(*args, **kwargs)
+            if opened:
+                with conn.cursor() as cur:
+                    cur.execute("SET client_encoding = LATIN1")
+            opened.append(MagicMock(wraps=conn))
+            return opened[-1]
+
+        monkeypatch.setattr(adbc_pg, "connect", change_second_encoding)
+        writer = PostgreSQLWriter(dsn, overwrite=True, write_workers=2)
+        try:
+            with pytest.raises(ValueError, match="client_encoding.*UTF8"):
+                writer.setup(entity)
+        finally:
+            writer.close()
+
+        assert len(opened) == 2
+        for connection in opened:
+            connection.close.assert_called_once_with()
+        with psycopg.connect(dsn) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM artists").fetchone() == (2,)
+
     def test_failed_write_connection_leaves_tables_untouched(
         self, entity, ipc_dict, schemas, monkeypatch
     ):
@@ -609,6 +685,8 @@ class TestWriteWorkerCap:
         ddl_conn.execute.return_value.fetchone.return_value = ("public",)
         monkeypatch.setattr(psycopg, "connect", MagicMock(return_value=ddl_conn))
         adbc_connect = MagicMock()
+        cursor = adbc_connect.return_value.cursor.return_value.__enter__.return_value
+        cursor.fetchone.return_value = ("UTF8",)
         monkeypatch.setattr(adbc_pg, "connect", adbc_connect)
 
         writer = PostgreSQLWriter(
@@ -636,6 +714,9 @@ class TestCancelRequests:
         ddl_conn = MagicMock()
         ddl_conn.execute.return_value.fetchone.return_value = ("public",)
         monkeypatch.setattr(psycopg, "connect", MagicMock(return_value=ddl_conn))
+        for conn in conns:
+            cursor = conn.cursor.return_value.__enter__.return_value
+            cursor.fetchone.return_value = ("UTF8",)
         monkeypatch.setattr(adbc_pg, "connect", MagicMock(side_effect=conns))
         monkeypatch.setattr(postgresql, "_CLOSE_TIMEOUT", 0.2)
         writer = PostgreSQLWriter(

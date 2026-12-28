@@ -37,6 +37,8 @@ from discogskit._console import status
 from discogskit.writers import OutputExistsError
 
 if TYPE_CHECKING:
+    import adbc_driver_postgresql.dbapi as adbc_pg
+
     from discogskit.entities import EntityDef
 
 # ------------------------------------------------------------------------------------------------------------------------
@@ -138,6 +140,21 @@ def _split_table_groups(n: int, entity: EntityDef) -> list[list[str]]:
 # ------------------------------------------------------------------------------------------------------------------------
 # ADBC flush helpers
 # ------------------------------------------------------------------------------------------------------------------------
+
+
+def _check_client_encoding(conn: adbc_pg.Connection) -> None:
+    """Arrow sends UTF-8 bytes to COPY even when the server expects another encoding."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT current_setting('client_encoding')")
+        row = cur.fetchone()
+    encoding = row[0] if row else None
+    if encoding != "UTF8":
+        raise ValueError(
+            f"PostgreSQL write connection has client_encoding={encoding!r}. "
+            "Set client_encoding to UTF8 for COPY and check your connection options."
+        )
+    # End the probe transaction before another connection replaces the tables.
+    conn.commit()
 
 
 def _flush_group(
@@ -319,6 +336,8 @@ class PostgreSQLWriter:
         self._unlogged = unlogged
         self._write_workers = write_workers
 
+        # Override libpq defaults and options for the schema probe and every worker.
+        dsn = make_conninfo(dsn, client_encoding="UTF8")
         self._conn = psycopg.connect(dsn, autocommit=True)
 
         if schema is not None:
@@ -370,6 +389,7 @@ class PostgreSQLWriter:
 
                 check_conn = adbc_pg.connect(dsn)
                 try:
+                    _check_client_encoding(check_conn)
                     with check_conn.cursor() as cur:
                         cur.execute("SELECT current_schema()")
                         adbc_row = cur.fetchone()
@@ -478,7 +498,9 @@ class PostgreSQLWriter:
         conns = []
         try:
             for _ in range(n):
-                conns.append(adbc_pg.connect(self._dsn))
+                conn = adbc_pg.connect(self._dsn)
+                conns.append(conn)
+                _check_client_encoding(conn)
         except BaseException:
             for conn in conns:
                 # Report the connect error, not a failure to close.
