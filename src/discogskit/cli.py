@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import signal
+import threading
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from enum import Enum
@@ -173,25 +174,29 @@ def _outcome_protected(writer: Writer) -> Generator[Callable[[], bool], None, No
 
     Once ``writer`` is settled, the run is already ending: a Ctrl+C is only noted, so the error reaches the user with the
     directory that holds the files kept, and the exit code is 130. Yields a function that tells whether one was. Until
-    then, Ctrl+C raises ``KeyboardInterrupt`` as usual. Changes nothing for a database writer, or if SIGINT has another handler than
-    Python's own, e.g. when it's ignored.
+    then, Ctrl+C raises ``KeyboardInterrupt`` as usual. Changes nothing for a database writer, off the main thread, where
+    no signal handler can be set, or if SIGINT has another handler than Python's own, e.g. when it's ignored.
     """
     noted = False
+    if (
+        not isinstance(writer, _FileWriter)
+        or threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGINT) is not signal.default_int_handler
+    ):
+        yield lambda: noted
+        return
 
     def on_sigint(signum: int, frame: FrameType | None) -> None:
         nonlocal noted
-        if not (isinstance(writer, _FileWriter) and writer.settled):
+        if not writer.settled:
             signal.default_int_handler(signum, frame)
         noted = True
 
-    previous = signal.getsignal(signal.SIGINT)
     try:
-        if previous is signal.default_int_handler:
-            signal.signal(signal.SIGINT, on_sigint)
+        signal.signal(signal.SIGINT, on_sigint)
         yield lambda: noted
     finally:
-        if previous is signal.default_int_handler:
-            signal.signal(signal.SIGINT, previous)
+        signal.signal(signal.SIGINT, signal.default_int_handler)
         # Here rather than where the error is caught: Ctrl+C can come while the message prints or the writer closes.
         if noted:
             raise typer.Exit(130) from None

@@ -70,6 +70,7 @@ class _HeldSigint:
             self.deliver()
         except KeyboardInterrupt:
             # Also one landing as soon as the handler is back: it mustn't replace an error that names the files kept.
+            self.interrupted = True
             raise KeyboardInterrupt(message) from exc
 
     def __init__(self) -> None:
@@ -145,8 +146,9 @@ class StagedFiles:
         # Absolute, so cleanup acts on these directories even if the working directory changes during the run.
         output_dir = output_dir.absolute()
         self.final_dir = output_dir / entity_name
-        # Whether commit() raised. Its error says what is on disk, so a later Ctrl+C mustn't replace it.
-        self.settled = False
+        # The latest commit()'s, None before.
+        self._held: _HeldSigint | None = None
+        self._failed = False
         # The directories this run created, deepest first: discard() removes the ones still empty.
         self._created_dirs: list[Path] = []
         try:
@@ -189,6 +191,7 @@ class StagedFiles:
         staging directory is kept and the message names it.
         """
         with _HeldSigint() as held:
+            self._held = held
             token = _held_sigint.set(held)
             try:
                 total_bytes = self._move_all(held)
@@ -197,7 +200,7 @@ class StagedFiles:
                 held.deliver()
             except BaseException:
                 # Before the block ends, while Ctrl+C is still held back.
-                self.settled = True
+                self._failed = True
                 raise
             finally:
                 _held_sigint.reset(token)
@@ -215,6 +218,11 @@ class StagedFiles:
 
     def path(self, name: str) -> Path:
         return self.staging_dir / name
+
+    @property
+    def settled(self) -> bool:
+        """Whether ``commit()`` raised. Its error says what is on disk, so a later Ctrl+C mustn't replace it."""
+        return self._failed or (self._held is not None and self._held.interrupted)
 
     def _delete(self, obsolete: Iterable[str]) -> None:
         for name in obsolete:

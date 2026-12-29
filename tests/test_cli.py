@@ -14,6 +14,8 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import Token
 from importlib.metadata import version
 from pathlib import Path
 from typing import BinaryIO, ClassVar
@@ -919,6 +921,39 @@ class TestInterruptedPublication:
         assert f"incomplete copy at {entity_dir / names[copied]}. " in output
         assert f"The completed files not moved yet are in {staging}." in output
 
+    def test_ctrl_c_twice_after_publication_keeps_the_message(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The first Ctrl+C lands once every file is in place, just before it's no longer held back, the second as the
+        message prints."""
+        held_sigint = _staging._held_sigint
+
+        class InterruptedVar:
+            get = held_sigint.get
+            set = held_sigint.set
+
+            @staticmethod
+            def reset(token: Token[_staging._HeldSigint | None]) -> None:
+                held_sigint.reset(token)
+                signal.raise_signal(signal.SIGINT)
+
+        print_interrupted = cli._print_interrupted
+
+        def interrupted_print(message: str) -> None:
+            signal.raise_signal(signal.SIGINT)
+            print_interrupted(message)
+
+        monkeypatch.setattr(_staging, "_held_sigint", InterruptedVar)
+        monkeypatch.setattr(cli, "_print_interrupted", interrupted_print)
+        _widen_console(monkeypatch)
+        result = self._convert(tmp_path, ARTISTS_XML, "-f", "parquet")
+
+        output = unstyle(result.output)
+        assert result.exit_code == 130, output
+        entity_dir = tmp_path / "out" / "artists"
+        assert list((tmp_path / "out").iterdir()) == [entity_dir]
+        assert f"files are in {entity_dir}, and the output there is complete." in output
+
     @uses_hard_links
     @pytest.mark.parametrize("failure", ["move", "copy"])
     @pytest.mark.parametrize("during", ["unwinding", "printing", "closing"])
@@ -1039,6 +1074,59 @@ class TestInterruptedPublication:
             f"Interrupted. Moving the output into {entity_dir} stopped after 1 of {len(self._TABLES)} files. The "
             f"completed files not moved yet are in {staging}. Move them by hand, or run again with --overwrite.\n"
         ) in output
+
+
+class TestSigintHandler:
+    """Commands run off the main thread, where no signal handler can be set, and leave the caller's handler as it was."""
+
+    @staticmethod
+    def _args(command: str, tmp_path: Path) -> list[str]:
+        gz = _dump_gz(tmp_path, "artists", ARTISTS_XML)
+        target = (
+            ["-f", "parquet", "--output", str(tmp_path / "out")]
+            if command == "convert"
+            else ["--dsn", str(tmp_path / "out.db")]
+        )
+        options = ["--parse-workers", "1", "--no-progress"]
+        return [command, str(gz), *target, *options]
+
+    @staticmethod
+    def _run_in_thread(args: list[str]) -> Result:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            return executor.submit(runner.invoke, app, args).result(timeout=60)
+
+    def test_failed_move_off_the_main_thread_names_the_rest(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        fail_after_first_move(monkeypatch)
+        _widen_console(monkeypatch)
+        result = self._run_in_thread(self._args("convert", tmp_path))
+
+        output = unstyle(result.output)
+        assert result.exit_code == 1, output
+        (staging,) = (tmp_path / "out").glob("artists.partial-*")
+        assert "Error: Moving the output into " in output
+        assert f"not moved yet are in {staging}." in output
+
+    @pytest.mark.parametrize("command", ["convert", "load"])
+    @pytest.mark.parametrize("custom", [False, True], ids=["default", "custom"])
+    @pytest.mark.parametrize("off_main", [False, True], ids=["main", "thread"])
+    def test_handler_is_unchanged_after_a_run(
+        self, tmp_path: Path, off_main: bool, custom: bool, command: str
+    ) -> None:
+        def handler(signum: int, frame: object) -> None:
+            """Stands for the caller's own."""
+
+        wanted = handler if custom else signal.default_int_handler
+        args = self._args(command, tmp_path)
+        previous = signal.signal(signal.SIGINT, wanted)
+        try:
+            result = self._run_in_thread(args) if off_main else runner.invoke(app, args)
+            assert signal.getsignal(signal.SIGINT) is wanted
+        finally:
+            signal.signal(signal.SIGINT, previous)
+
+        assert result.exit_code == 0, unstyle(result.output)
 
 
 class TestUnwritableOutputCheckedUpFront:
