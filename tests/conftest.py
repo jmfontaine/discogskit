@@ -126,8 +126,10 @@ def require_or_skip(reason: str, env: str = "DISCOGSKIT_REQUIRE_DOCKER") -> NoRe
 
 
 # For throwaway repositories: none of the developer's git configuration (identity, signing, hooks, URL rewrites), and no
-# variable that points git at another repository.
+# variable that points git at another repository. Only local repositories are reachable: git, and any script a test runs
+# with these variables, refuses SSH and HTTPS remotes before it connects.
 GIT_ENV = {
+    "GIT_ALLOW_PROTOCOL": "file",
     "GIT_AUTHOR_EMAIL": "test@example.com",
     "GIT_AUTHOR_NAME": "test",
     "GIT_COMMITTER_EMAIL": "test@example.com",
