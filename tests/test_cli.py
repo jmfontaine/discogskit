@@ -1154,6 +1154,33 @@ class TestStrict:
         assert "Strict" not in output
         assert self._published(target, tmp_path)
 
+    @pytest.mark.parametrize("strict", [True, False])
+    def test_records_in_a_nested_container_are_not_loaded(
+        self, monkeypatch: pytest.MonkeyPatch, strict: bool, tmp_path: Path
+    ) -> None:
+        """A strict load committed the nested records as rows before it failed; one with a real record's id failed any
+        run as a duplicate (#324)."""
+        _widen_console(monkeypatch)
+        gz = write_dump(
+            tmp_path / _ENTITY_FILE,
+            "artists",
+            "<artist><id>1</id><artists><artist><id>2</id></artist><artist><id>3</id></artist></artists></artist>\n"
+            "<artist><id>2</id></artist>\n",
+        )
+        args = self._args("sqlite", gz, tmp_path)
+        result = runner.invoke(app, [*args, "--strict"] if strict else args)
+        output = unstyle(result.output)
+        assert result.exit_code == (1 if strict else 0), output
+        assert ("unhandled XML element <artists> in <artist>" in output) is strict, (
+            output
+        )
+        conn = sqlite3.connect(tmp_path / "out.db")
+        try:
+            rows = conn.execute("SELECT id FROM artists ORDER BY id").fetchall()
+        finally:
+            conn.close()
+        assert rows == [(1,), (2,)]
+
     @pytest.mark.parametrize("target", _TARGETS)
     def test_unhandled_elements_fail_the_run_before_publishing(
         self, monkeypatch: pytest.MonkeyPatch, target: str, tmp_path: Path

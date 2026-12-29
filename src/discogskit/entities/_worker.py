@@ -94,7 +94,6 @@ def _line(element: etree._Element) -> str:
 
 def _record_lines(
     xml_data: bytes,
-    container: str,
     record: etree._Element,
     ordinal: int,
     element: etree._Element,
@@ -106,50 +105,29 @@ def _record_lines(
     65535, e.g. for a compact record whose first text is nested deep; see ``_scan_lines``.
     """
     root_tag = record.tag
-    # The element's position among the record's elements in document order, which expat counts too. A record that
-    # holds records of its own (under a nested container) lost their content when the worker cleared them, so the
-    # count would no longer match expat's.
-    elements = [e for e in record.iter() if isinstance(e.tag, str)]
-    nested_records = any(
-        e.tag == root_tag and (p := e.getparent()) is not None and p.tag == container
-        for e in elements[1:]
-    )
-    offset = (
-        None
-        if nested_records
-        else next((i for i, e in enumerate(elements) if e is element), None)
-    )
-    # One per open record: [its start line, elements started in it so far, the element's start line or 0].
-    open_records: list[list[int]] = []
-    seen = 0
+    # The element's position among the record's elements in document order, which expat counts too.
+    elements = (e for e in record.iter() if isinstance(e.tag, str))
+    offset = next(i for i, e in enumerate(elements) if e is element)
+    current = -1
+    position = 0
+    record_line = 0
 
-    def is_record(name: str, ancestors: list[str]) -> bool:
-        # The worker's selection: record tags whose parent is the container tag.
-        return name == root_tag and bool(ancestors) and ancestors[-1] == container
-
-    def on_end(name: str, ancestors: list[str]) -> tuple[int, int] | None:
-        nonlocal seen
-        if not is_record(name, ancestors):
-            return None
-        record_line, _, element_line = open_records.pop()
-        # The worker handles records in end-event order.
-        if seen == ordinal:
-            return record_line, element_line
-        seen += 1
+    def on_start(name: str, line: int, ancestors: list[str]) -> tuple[int, int] | None:
+        nonlocal current, position, record_line
+        # The worker's selection: record tags directly under the container.
+        if len(ancestors) == 1 and name == root_tag:
+            current += 1
+            position = 0
+            record_line = line
+        else:
+            position += 1
+        if current == ordinal and position == offset:
+            return record_line, line
         return None
 
-    def on_start(name: str, line: int, ancestors: list[str]) -> None:
-        for counts in open_records:
-            if counts[1] == offset:
-                counts[2] = line
-            counts[1] += 1
-        if is_record(name, ancestors):
-            open_records.append([line, 1, line if offset == 0 else 0])
-
-    found = _scan_lines(xml_data, on_start, on_end)
+    found = _scan_lines(xml_data, on_start)
     if found is not None:
-        record_line, element_line = found
-        return str(record_line), str(element_line) if element_line else "unknown"
+        return str(found[0]), str(found[1])
     # expat rejected the chunk (or missed the record). From line 65535 on, lxml can report another node's line, even a
     # smaller one. Its lines are the elements' own only when the chunk can't reach that line; counting CRs too keeps
     # the bound safe whatever the line breaks. They're where the start tags end rather than where they start.
@@ -161,7 +139,6 @@ def _record_lines(
 def _scan_lines(
     xml_data: bytes,
     on_start: Callable[[str, int, list[str]], _T | None],
-    on_end: Callable[[str, list[str]], _T | None] | None = None,
     *,
     on_text: Callable[[str, int, list[str]], _T | None] | None = None,
 ) -> _T | None:
@@ -169,9 +146,9 @@ def _scan_lines(
 
     lxml's ``sourceline`` can't be used for this: libxml2 stores element lines in 16 bits, so past line 65535 it only
     estimates, and a chunk can run to millions of lines. ``on_start`` gets each element's name, the line where its
-    start tag begins and the names of its open ancestors; ``on_end`` gets the name and the ancestors; ``on_text`` gets
-    a piece of character data, the line where it begins and the names of the elements it's in. Names of namespaced
-    elements are "<uri> <local name>", so they never equal a bare tag, just as lxml's never do.
+    start tag begins and the names of its open ancestors; ``on_text`` gets a piece of character data, the line where it
+    begins and the names of the elements it's in. Names of namespaced elements are "<uri> <local name>", so they never
+    equal a bare tag, just as lxml's never do.
 
     Returns None when no visitor returns a value, or when expat rejects the chunk: it accepts fewer names than libxml2
     (e.g. U+0370), so it can fail on a chunk lxml parsed. This re-reads the whole chunk, so it's for failure paths only.
@@ -179,10 +156,8 @@ def _scan_lines(
     parser = expat.ParserCreate(namespace_separator=" ")
     ancestors: list[str] = []
 
-    def end(name: str) -> None:
+    def end(_name: str) -> None:
         ancestors.pop()
-        if on_end is not None and (result := on_end(name, ancestors)) is not None:
-            raise _ScanResult(result)
 
     def start(name: str, _attrs: object) -> None:
         if (result := on_start(name, parser.CurrentLineNumber, ancestors)) is not None:
@@ -300,9 +275,11 @@ def extract_chunk_to_ipc(args: ChunkArgs) -> ChunkResult:
         for _, event_elem in parser.read_events():
             # Only "end" events are asked for, and each carries an element; the stubs type every kind of event.
             elem = cast("etree._Element", event_elem)
-            # Only records directly under the container are records; e.g. <label> also appears inside <sublabels>.
+            # Only elements directly under the container, the document's root, are records: <label> also appears inside
+            # <sublabels>, and a record could hold an element named like the container (#324). Those belong to the
+            # record around them, whose parser needs them whole, so they're neither parsed nor cleared here.
             parent = elem.getparent()
-            if parent is None or parent.tag != entity.name:
+            if parent is None or parent.getparent() is not None:
                 continue
             try:
                 entity.append_record(cols, elem, unknown)
@@ -313,11 +290,7 @@ def extract_chunk_to_ipc(args: ChunkArgs) -> ChunkResult:
                 id_part = "" if record_id is None else f", id={record_id!r}"
                 element = exc.element if isinstance(exc, ElementValueError) else elem
                 line, element_line = _record_lines(
-                    _chunk_xml(args, header, footer),
-                    entity.name,
-                    elem,
-                    ordinal,
-                    element,
+                    _chunk_xml(args, header, footer), elem, ordinal, element
                 )
                 detail = (
                     exc if element is elem else f"{exc} at chunk line {element_line}"
@@ -333,14 +306,10 @@ def extract_chunk_to_ipc(args: ChunkArgs) -> ChunkResult:
             # parser has usually read it already, and clear() alone would delete it.
             cast(_Clearable, elem).clear(keep_tail=True)
             # Each child of the container before this record is checked and deleted here, in document order, with
-            # the text after it; those after the chunk's last record are checked once parsing ends. A nested element
-            # named like the container isn't the container, so its children aren't checked.
-            top_level = parent.getparent() is None
-            if top_level:
-                check_top_text(parent)
+            # the text after it; those after the chunk's last record are checked once parsing ends.
+            check_top_text(parent)
             while elem.getprevious() is not None:
-                if top_level:
-                    check_top_level(parent[0])
+                check_top_level(parent[0])
                 del parent[0]
 
     # libxml2's error log is shared by every parser in the thread, and a syntax error copies it whole: cleared here,
