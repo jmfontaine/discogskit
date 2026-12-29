@@ -404,6 +404,10 @@ tables. With `--overwrite`, the existing tables are dropped and recreated, all i
 foreign keys depend on them, the load stops and lists those objects instead of dropping them. The write connections open
 before anything is dropped, so a load that can't open them (for example, when the server reaches `max_connections`)
 leaves the existing tables as they were.
+Every connection uses UTF-8, the encoding of the text discogskit sends: a different `client_encoding` in the DSN, its
+`options`, `PGCLIENTENCODING` or `PGOPTIONS` is ignored. If something between discogskit and the server, such as a
+connection pooler, still gives a write connection another encoding, the load stops before it drops or creates any of the
+entity's tables.
 
 `--pg-write-workers` splits each entity's tables into groups, one per worker, and writes each group on its own
 connection. An entity with fewer tables than workers gets one worker per table. With more than one worker, each group
