@@ -25,6 +25,7 @@ just qa                 # All quality checks
 just dead-code          # Find unused code
 just deps-unused        # Find unused/undeclared deps
 just skill-references   # Regenerate the agent skill's command, schema and DDL references
+just version-only N     # Check, as CI does, whether pull request N changes the project version and nothing else
 ```
 
 ## Architecture
@@ -73,7 +74,9 @@ A new entity module also needs its `ENTITY` added to the tuple in `entities/__in
 
 Before finishing a change, run `just format && just lint-fix && just type-check && just test-unit`. Pre-commit hooks run the same checks plus dead-code detection and deptry.
 
-`CI passed`, the `ci-passed` job in `.github/workflows/qa.yml`, is the only required status check. It needs every other job in that workflow, so a job added there must be added to its `needs`; no ruleset change is required.
+`CI passed`, the `ci-passed` job in `.github/workflows/qa.yml`, is the only required status check. It needs every other job in that workflow and runs `scripts/check_ci_jobs.py`, which requires each job of the selected checks to have succeeded, every matrix entry included. A job added there must be added to its `needs` and to that script, and a job renamed or resized there changed in the script too; no ruleset change is required.
+
+The `select` job picks the checks. A pull request that changes only the project version in `pyproject.toml` and `uv.lock`, the way `just release-prepare` or `just release-next` does, runs the `version-only` job: the lockfile, then the built wheel, source archive and installed CLI (`scripts/check_package.py`). `scripts/check_version_only.py`, whose docstring gives the rule, decides from the whole diff, never from a title, label or branch name. Every other pull request, one the script can't judge, a push to `main`, a manual run and a release get the full QA. A change to what the two recipes write must update that script too, or their pull requests run the full QA.
 
 ## Design principles
 
@@ -102,4 +105,4 @@ GitHub web UI.
 
 ### Deviations From the Shared Workflow
 
-None.
+- **Version-only pull requests skip the automatic agent review.** Pull request `N` qualifies only when `just version-only N` exits 0, run from an up-to-date checkout of `main`, never from the pull request's branch, which could change the recipe or this entry. It is the check CI selects its jobs with. An unattended run calls it in the environment its launcher provides, which reaches GitHub over HTTPS and never through a personal SSH agent. Run it again whenever the head or the base changes; when it fails or can't run, for any reason, do the agent review. A stack and an explicit request for a review always get one. The required checks, the maintainer's review and the manual merge stay.

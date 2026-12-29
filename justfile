@@ -282,3 +282,28 @@ type-check:
 # Audit public API type annotation coverage
 verify-types:
     uv run pyright --ignoreexternal --verifytypes discogskit
+
+# Check, as CI does, whether pull request N changes the project version and nothing else
+[positional-arguments]
+version-only number:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Asking for mergeability makes GitHub refresh the merge commit when main has moved.
+    read -r base head _ < <(gh pr view "$1" --json baseRefName,headRefOid,mergeable --jq '[.baseRefName, .headRefOid, .mergeable] | join(" ")') || {
+        echo "Error: could not read pull request $1"
+        exit 1
+    }
+    if [ "$base" != main ]; then
+        echo "Error: pull request $1 targets $base, not main"
+        exit 1
+    fi
+    git fetch --quiet origin "refs/pull/$1/merge"
+    merge=$(git rev-parse FETCH_HEAD)
+    script=$(mktemp)
+    trap 'rm -f "$script"' EXIT
+    # The base's own copy, as in qa.yml: a pull request never changes the rule that judges it.
+    if ! git show "$merge^1:scripts/check_version_only.py" >"$script"; then
+        echo "Error: the base of pull request $1 has no version-only check"
+        exit 1
+    fi
+    uv run --no-project python "$script" "$merge" "$head"

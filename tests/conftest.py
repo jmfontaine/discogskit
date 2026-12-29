@@ -6,6 +6,7 @@ import errno
 import gzip
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import NoReturn, cast
@@ -136,6 +137,33 @@ def require_or_skip(reason: str, env: str = "DISCOGSKIT_REQUIRE_DOCKER") -> NoRe
     if os.environ.get(env) == "1":
         pytest.fail(f"{reason}, but {env}=1 requires it")
     pytest.skip(reason)
+
+
+# For throwaway repositories: none of the developer's git configuration (identity, signing, hooks, URL rewrites), and no
+# variable that points git at another repository. Only local repositories are reachable: git, and any script a test runs
+# with these variables, refuses SSH and HTTPS remotes before it connects.
+GIT_ENV = {
+    "GIT_ALLOW_PROTOCOL": "file",
+    "GIT_AUTHOR_EMAIL": "test@example.com",
+    "GIT_AUTHOR_NAME": "test",
+    "GIT_COMMITTER_EMAIL": "test@example.com",
+    "GIT_COMMITTER_NAME": "test",
+    "GIT_CONFIG_GLOBAL": os.devnull,
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "PATH": os.environ["PATH"],
+}
+
+
+def run_git(repo: Path, *args: str) -> str:
+    """The output of a git command that must succeed in a throwaway repository."""
+    return subprocess.run(
+        ["git", *args],
+        capture_output=True,
+        check=True,
+        cwd=repo,
+        env=GIT_ENV,
+        text=True,
+    ).stdout.strip()
 
 
 def fail_after_first_move(monkeypatch: pytest.MonkeyPatch) -> None:
