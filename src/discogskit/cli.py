@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import os
+import signal
+import threading
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from enum import Enum
 from importlib.metadata import version
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated
 
 import typer
 from rich.table import Table
@@ -16,6 +20,10 @@ from discogskit import _skills, pipeline
 from discogskit._console import current, error, print_text, status
 from discogskit.entities import ENTITIES, EntityDef, detect_entity
 from discogskit.writers import Writer, get_file_writer, get_writer
+from discogskit.writers._files import _FileWriter
+
+if TYPE_CHECKING:
+    from types import FrameType
 
 
 class OutputFormat(str, Enum):
@@ -160,6 +168,45 @@ def _print_result(
         current().print(tbl)
 
 
+@contextmanager
+def _outcome_protected(writer: Writer) -> Generator[Callable[[], bool], None, None]:
+    """Keep Ctrl+C from replacing an error that says what a file writer left on disk.
+
+    Once ``writer`` is settled, the run is already ending: a Ctrl+C is only noted, so the error reaches the user with the
+    directory that holds the files kept, and the exit code is 130. Yields a function that tells whether one was. Until
+    then, Ctrl+C raises ``KeyboardInterrupt`` as usual. Changes nothing for a database writer, off the main thread, where
+    no signal handler can be set, or if SIGINT has another handler than Python's own, e.g. when it's ignored.
+    """
+    noted = False
+    if (
+        not isinstance(writer, _FileWriter)
+        or threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGINT) is not signal.default_int_handler
+    ):
+        yield lambda: noted
+        return
+
+    def on_sigint(signum: int, frame: FrameType | None) -> None:
+        nonlocal noted
+        if not writer.settled:
+            signal.default_int_handler(signum, frame)
+        noted = True
+
+    try:
+        signal.signal(signal.SIGINT, on_sigint)
+        yield lambda: noted
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        # Here rather than where the error is caught: Ctrl+C can come while the message prints or the writer closes.
+        if noted:
+            raise typer.Exit(130) from None
+
+
+def _print_interrupted(message: str) -> None:
+    current().print()
+    print_text(Text.assemble("  ", (f"Interrupted. {message}", "yellow")))
+
+
 def _run_jobs(
     jobs: list[tuple[Path, str]],
     writer: Writer,
@@ -185,55 +232,64 @@ def _run_jobs(
     # The pipeline shows a progress bar only on a terminal; elsewhere it prints
     # per-chunk lines, as with --no-progress.
     verbose = not (progress and current().is_terminal) or profile
-    try:
-        for _, entity_name in jobs:
-            writer.check(ENTITIES[entity_name])
-        for gz_path, entity_name in jobs:
-            current().print()
-            print_text(
-                Text.assemble(
-                    (entity_name.capitalize(), "bold green"),
-                    "  ",
-                    (gz_path.name, "dim"),
+    with _outcome_protected(writer) as interrupted:
+        try:
+            for _, entity_name in jobs:
+                writer.check(ENTITIES[entity_name])
+            for gz_path, entity_name in jobs:
+                current().print()
+                print_text(
+                    Text.assemble(
+                        (entity_name.capitalize(), "bold green"),
+                        "  ",
+                        (gz_path.name, "dim"),
+                    )
                 )
-            )
-            # Without a progress bar (--no-progress, --profile, or output that
-            # isn't a terminal), echo the run's settings.
-            if verbose:
-                status("Workers", str(parse_workers))
-                status("Chunk size", f"{chunk_mb} MiB")
-                status("Write queue", str(write_queue))
-                status("Source", str(gz_path))
+                # Without a progress bar (--no-progress, --profile, or output that
+                # isn't a terminal), echo the run's settings.
+                if verbose:
+                    status("Workers", str(parse_workers))
+                    status("Chunk size", f"{chunk_mb} MiB")
+                    status("Write queue", str(write_queue))
+                    status("Source", str(gz_path))
 
-            config = pipeline.PipelineConfig(
-                chunk_mb=chunk_mb,
-                entity=entity_name,
-                gz_path=gz_path,
-                keep_xml=keep_xml,
-                parse_workers=parse_workers,
-                profile=profile,
-                progress=progress,
-                strict=strict,
-                write_queue=write_queue,
-            )
-            result = pipeline.run(config, writer)
+                config = pipeline.PipelineConfig(
+                    chunk_mb=chunk_mb,
+                    entity=entity_name,
+                    gz_path=gz_path,
+                    keep_xml=keep_xml,
+                    parse_workers=parse_workers,
+                    profile=profile,
+                    progress=progress,
+                    strict=strict,
+                    write_queue=write_queue,
+                )
+                result = pipeline.run(config, writer)
 
-            _print_result(
-                result,
-                ENTITIES[entity_name],
-                verb=verb,
-                verbose=verbose,
-            )
-    except KeyboardInterrupt:
-        current().print("\n  [yellow]Interrupted — cleaning up …[/]")
-        raise typer.Exit(130) from None
-    # Top-level error boundary: any failure becomes a one-line error and exit 1,
-    # named by its type when it has no message (e.g. MemoryError).
-    except Exception as exc:  # noqa: BLE001
-        error(str(exc) or type(exc).__name__)
-        raise typer.Exit(1) from None
-    finally:
-        writer.close()
+                _print_result(
+                    result,
+                    ENTITIES[entity_name],
+                    verb=verb,
+                    verbose=verbose,
+                )
+        except KeyboardInterrupt as exc:
+            # One raised while the output files were moved into place says what is on disk.
+            if message := str(exc):
+                _print_interrupted(message)
+            else:
+                current().print("\n  [yellow]Interrupted — cleaning up …[/]")
+            raise typer.Exit(130) from None
+        # Top-level error boundary: any failure becomes a one-line error and exit 1,
+        # named by its type when it has no message (e.g. MemoryError).
+        except Exception as exc:  # noqa: BLE001
+            message = str(exc) or type(exc).__name__
+            if interrupted():
+                _print_interrupted(message)
+            else:
+                error(message)
+            raise typer.Exit(1) from None
+        finally:
+            writer.close()
 
 
 @app.command()

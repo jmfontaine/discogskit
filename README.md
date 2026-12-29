@@ -222,14 +222,22 @@ point, no files appear under their final names and any previous output stays unc
 name appeared during the run, the run leaves it unchanged, stops there and names it. On Linux and macOS, on a
 filesystem without hard links, such as exFAT and some network shares, `convert` without `--overwrite` copies each file
 into place instead of moving it. That takes longer and needs free space for a second copy of the file. An I/O error
-during a copy, such as a full disk, can leave an incomplete file in `<output>/<entity>/`; the error names it, and the
-finished files are kept as described below. Ctrl+C during a copy can also leave an incomplete file there, and deletes
-the finished files not in place yet: run the conversion again with `--overwrite`.
+during a copy, such as a full disk, or Ctrl+C can leave an incomplete file in `<output>/<entity>/`; the message names
+it, and the finished files are kept as described below.
+
+Ctrl+C before the first file is in place leaves any previous output unchanged. Once files are being moved, the run
+finishes moving them, which is nearly instant, then stops and says that the output is complete. Only a copy stops at
+once. The message then names the directory with the finished files not in place yet, as when a move fails. Either way,
+the exit code is 130. Another Ctrl+C while the run is ending doesn't hide that message.
+
+If a run failed or was interrupted and you have no message that names a directory, e.g. because the output was lost,
+look for an `<entity>.partial-*` directory in the output directory. It can hold the only complete files: run the
+conversion again with `--overwrite` before you delete it.
 
 Don't run two conversions of the same entity into the same output directory at once: their files can end up mixed. A
-process killed mid-run can leave an `<entity>.partial-*` directory behind; it's safe to delete. A failed run removes
-the output directory (and its parents) if it created them and they're still empty; directories that existed before
-stay.
+process killed mid-run can leave an `<entity>.partial-*` directory behind; it's safe to delete once you have complete
+output. A failed run removes the output directory (and its parents) if it created them and they're still empty;
+directories that existed before stay.
 
 For JSONL, existing output means a `.jsonl`, `.jsonl.gz` or `.jsonl.bz2` file in `<output>/<entity>/`, whichever
 `--compression` the run uses, so a reader globbing `*.jsonl*` doesn't read two runs' files. For the same reason,
@@ -241,7 +249,8 @@ Before it decompresses anything, a run checks that it can create files in the ou
 exist yet, in its nearest existing parent) and move them into an existing `<output>/<entity>/`, and fails early if it
 can't (e.g. a directory isn't writable, or a parent is a file). If moving the finished files fails anyway, the run keeps
 them: the error names the `<entity>.partial-*` directory that holds the files not moved yet, which can then be
-moved by hand. Files moved before the failure are already in `<output>/<entity>/`, next to any older files.
+moved by hand. Files moved before the failure are already in `<output>/<entity>/`, next to any older files. After
+moving the rest of a JSONL run with `--overwrite` by hand, also delete the entity's table files of the other codecs.
 
 | Option | Values |
 |-----------------|-------------------------------|
@@ -650,7 +659,12 @@ doesn't support, a compression level that isn't an `int` or is out of the codec'
 `create_schema` without `schema`, before creating any file or connecting to PostgreSQL. `run()` raises `ValueError` for
 a `PipelineConfig` with a `chunk_mb` or `parse_workers` below 1 or a negative `write_queue`, before it decompresses the
 dump or touches the output.
-Other failures raise other exceptions, e.g. `ValueError` for a value discogskit can't store.
+Other failures raise other exceptions, e.g. `ValueError` for a value discogskit can't store. Ctrl+C raises
+`KeyboardInterrupt`; if it came while a file writer moved its files into place, the exception's message says that the
+output is complete, or names the directory that holds the files not moved yet. Another Ctrl+C before `run()` has ended
+can replace such an exception, or the error for a failed move, with a `KeyboardInterrupt` without a message; the
+replaced one is normally in its chain of `__context__` attributes. If you find neither message, look for an
+`<entity>.partial-*` directory in the output directory.
 
 ```python
 from pathlib import Path
