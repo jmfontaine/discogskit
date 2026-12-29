@@ -1261,27 +1261,38 @@ class TestMalformedXmlAfterTheLastRecord:
     with --overwrite dropped the existing tables before it failed on a second document (#328)."""
 
     @pytest.mark.parametrize(
-        "tail, error",
+        "closer, tail, error",
         [
             (
-                "<!-- \0 -->",
+                b"</artists>",
+                b"<!-- \0 -->",
                 "Malformed XML after the last <artist> record at byte 52: ",
             ),
-            (
-                "<artists><artist><id>8</id></artist></artists>",
-                "Unexpected <artist> at byte 56: </artists> at byte 36 must come after the last record",
+            *(
+                (
+                    closer,
+                    b"<artists><artist><id>8</id></artist></artists>",
+                    "Unexpected markup at byte 36, before the <artist> record at byte ",
+                )
+                for closer in (b"</artists>", b"</wrong>", b"</artists\xff>")
             ),
         ],
-        ids=["nul-in-comment", "second-document"],
+        ids=[
+            "nul-in-comment",
+            "second-document",
+            "second-document-after-wrong-closer",
+            "second-document-after-invalid-utf8-closer",
+        ],
     )
     @pytest.mark.parametrize("strict", [True, False])
     @pytest.mark.parametrize("target", TestStrict._TARGETS)
     def test_fails_before_touching_the_output(
         self,
         monkeypatch: pytest.MonkeyPatch,
+        closer: bytes,
         error: str,
         strict: bool,
-        tail: str,
+        tail: bytes,
         target: str,
         tmp_path: Path,
     ) -> None:
@@ -1290,9 +1301,9 @@ class TestMalformedXmlAfterTheLastRecord:
         good_dir.mkdir()
         bad_dir.mkdir()
         good = write_dump(good_dir / _ENTITY_FILE, "artists", ARTISTS_XML)
-        dump = f"<artists><artist><id>9</id></artist></artists>\n{tail}\n"
+        records = b"<artists><artist><id>9</id></artist>"
         bad = bad_dir / _ENTITY_FILE
-        bad.write_bytes(gzip.compress(dump.encode()))
+        bad.write_bytes(gzip.compress(records + closer + b"\n" + tail + b"\n"))
         output = tmp_path / ("out.db" if target == "sqlite" else "out")
 
         def output_bytes() -> dict[Path, bytes]:

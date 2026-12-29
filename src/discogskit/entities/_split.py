@@ -19,7 +19,8 @@ comment, a malformed start tag, a stray or missing closing tag — is a hard err
 record other than XML whitespace, an XML 1.0 UTF-8 declaration at byte 0 and the container's bare start tag, and
 anything after the last record other than whitespace, well-formed comments and processing instructions, and exactly
 one occurrence of the container's own closing tag: we fail loudly instead of guessing what unrecognized content means
-or silently dropping it.
+or silently dropping it. Between two records, markup that could hide the container's end or the start of another
+document is an error here too (see ``_find_misplaced_markup``); the workers reject any other stray content.
 Each returned chunk ``[start, end)`` is guaranteed to contain only complete top-level elements, so workers can wrap
 the bytes in an XML envelope and parse them as a document.
 """
@@ -67,10 +68,28 @@ _NOT_NAME_CHAR = re.compile(
 _REMAP_BYTES = 256 * 1024 * 1024
 
 
-def _compile_pattern(tag: bytes, container: bytes) -> re.Pattern[bytes]:
+# Every "<" between two records: comments, CDATA sections and processing instructions, matched whole so that nothing
+# inside them counts as a tag, then an end tag's name, a start tag's name, or, for anything else, ``bad``. An XML
+# declaration isn't a processing instruction: it starts another document.
+_GAP_MARKUP = re.compile(
+    rb"<(?:!--(?s:.*?)-->|!\[CDATA\[(?s:.*?)\]\]>|\?(?![xX][mM][lL][\s?])(?s:.*?)\?>"
+    rb"|/(?P<end>[^\s<>/]+)\s*>|(?P<start>[^\s<>/!?]+)|(?P<bad>))"
+)
+
+# The rest of a start tag after its name: one attribute at a time, then the end. Neither runs past a "<", which XML
+# doesn't allow in a tag, so a gap full of broken tags is still read in linear time.
+_ATTR = re.compile(rb"\s+[^\s=/<>\"']+\s*=\s*(?:\"[^<\"]*\"|'[^<']*')")
+_TAG_END = re.compile(rb"\s*(?P<empty>/)?>")
+
+# How deep stray elements may nest between two records, and how long their names may be, before the scan rejects them
+# itself instead of leaving them to the workers. This bounds the memory it takes to match their tags.
+_MAX_STRAY_DEPTH = 256
+_MAX_STRAY_NAME = 1024
+
+
+def _compile_pattern(tag: bytes) -> re.Pattern[bytes]:
     """Compile a pattern matching every ``<tag>``, ``<tag .../>`` and ``</tag>`` occurrence of ``tag``, plus every
-    ``</container>``, comment, CDATA section, processing instruction and DOCTYPE declaration, each matched whole or
-    not at all.
+    comment, CDATA section, processing instruction and DOCTYPE declaration, each matched whole or not at all.
 
     A tag name that only shares ``tag`` as a prefix (``<label`` inside ``<labelfoo>`` or the container
     ``<labels>``) fails every branch below and is silently skipped, the same way a plain non-matching byte is.
@@ -93,11 +112,6 @@ def _compile_pattern(tag: bytes, container: bytes) -> re.Pattern[bytes]:
         + rb"|/"
         + t
         + rb"(?:\s*(?P<close>>)|(?P<bad_close>(?![^\s>])))"
-        + rb"|/"
-        + re.escape(container)
-        + rb"(?:"
-        + _XML_WS
-        + rb"*(?P<container_close>>)|(?P<bad_container_close>(?![-.0-9:A-Z_a-z\x80-\xff])))"
         + rb"|!(?:--(?:(?s:.*?)-->|(?P<bad_comment>))"
         + rb"|\[CDATA\[(?:[^\]]*(?:\](?!\]>)[^\]]*)*\]\]>|(?P<bad_cdata>))"
         + rb"|DOCTYPE(?:[^\[>]*(?:\[[^\]]*\]\s*)?>|(?P<bad_doctype>)))"
@@ -106,11 +120,59 @@ def _compile_pattern(tag: bytes, container: bytes) -> re.Pattern[bytes]:
     )
 
 
+def _is_name(name: bytes) -> bool:
+    """Whether ``name`` is a Name in XML 1.0's grammar."""
+    try:
+        text = name.decode()
+    except UnicodeDecodeError:
+        return False
+    return bool(_NAME_START.match(text)) and not _NOT_NAME_CHAR.search(text)
+
+
+def _find_misplaced_markup(
+    mm: mmap.mmap, start: int, end: int, container: bytes
+) -> int | None:
+    """Return the offset of the first markup in ``[start, end)``, the gap between two records, that may end the
+    container or start another document, or None.
+
+    That is any markup but comments, processing instructions, CDATA sections and complete stray elements: a ``<``
+    that starts none of them (a DOCTYPE or an XML declaration included), an end tag that doesn't match the last open
+    start tag, a ``<container>`` outside any stray element, and a start tag that isn't shaped like one or is still open
+    at the next record, as a broken closing tag can look like. The workers reject what is left, such as text, complete
+    stray elements and what only they check: characters in text, attribute names and duplicates, entity references.
+    """
+    # Where each open stray element's tag starts, and its name.
+    open_elements: list[tuple[int, bytes]] = []
+    for match in _GAP_MARKUP.finditer(mm, start, end):
+        kind = match.lastgroup
+        if kind is None:
+            continue
+        pos = match.start()
+        name_start, name_end = match.span(kind)
+        if kind == "bad" or name_end - name_start > _MAX_STRAY_NAME:
+            return pos
+        name = mm[name_start:name_end]
+        if kind == "end":
+            if not open_elements or open_elements.pop()[1] != name:
+                return pos
+            continue
+        if not _is_name(name) or (name == container and not open_elements):
+            return pos
+        while attr := _ATTR.match(mm, name_end, end):
+            name_end = attr.end()
+        tag_end = _TAG_END.match(mm, name_end, end)
+        if tag_end is None or len(open_elements) == _MAX_STRAY_DEPTH:
+            return pos
+        if tag_end["empty"] is None:
+            open_elements.append((pos, name))
+    return open_elements[0][0] if open_elements else None
+
+
 def _markup(
     fileno: int, pattern: re.Pattern[bytes]
-) -> Iterator[tuple[int | None, int, int]]:
-    """Yield ``(lastindex, start, end)`` for each match of ``pattern`` in the file, in order, as ``finditer`` over one
-    mapping of the whole file would.
+) -> Iterator[tuple[int | None, int, int, mmap.mmap]]:
+    """Yield ``(lastindex, start, end, mapping)`` for each match of ``pattern`` in the file, in order, as ``finditer``
+    over one mapping of the whole file would. ``mapping`` is the one being scanned, open until the next match.
 
     Once a mapping has scanned ``_REMAP_BYTES``, the scan closes it and resumes in a fresh mapping at the end of the
     last match, which is where ``finditer`` itself would resume: no match is empty, and the pattern doesn't look
@@ -125,7 +187,7 @@ def _markup(
         try:
             for match in matches:
                 lastindex, (start, end) = match.lastindex, match.span()
-                yield lastindex, start, end
+                yield lastindex, start, end, mm
                 if end - pos >= _REMAP_BYTES:
                     resume = end
                     break
@@ -150,28 +212,29 @@ def _scan_records(
     found at depth zero. Each range starts at the first record or where the previous range ended, and ends at the
     first record end at least ``target_chunk_bytes`` past its start, except the last, which ends after the last
     record. Only the open range's start is kept, not every record's end: the releases dump has tens of millions
-    of records (issue #122). The scan reads the file at ``fileno`` through mappings of its own (see ``_markup``);
-    ``mm``, a mapping of the same file, only serves the checks and error messages, which read a few bytes each.
+    of records (issue #122). The scan reads the file at ``fileno`` through mappings of its own (see ``_markup``), and
+    so do the checks between records, which would otherwise keep most of the file resident; ``mm``, a mapping of the
+    same file, only serves the other checks and error messages, which read a few bytes each.
 
     Returns the ranges and the byte offset right after the last record. Raises ``ValueError`` for unsupported
     content before the first record (checked as soon as the scan reaches it, see ``_check_leading_content``), a
-    closing tag with no matching opener, a record after a ``</container>`` outside any record, an unclosed element at
-    end of file, malformed or unterminated markup, or no ``<tag>`` elements at all.
+    closing tag with no matching opener, markup between two records that may end the container or start another
+    document, an unclosed element at end of file, malformed or unterminated markup, or no ``<tag>`` elements at all.
     """
-    pattern = _compile_pattern(tag, container)
+    pattern = _compile_pattern(tag)
     group_index = pattern.groupindex
     open_group = group_index["open"]
     empty_group = group_index["empty"]
     close_group = group_index["close"]
-    container_close_group = group_index["container_close"]
     bad_groups = frozenset(v for k, v in group_index.items() if k.startswith("bad_"))
 
-    container_close = -1
+    whitespace = re.compile(_XML_WS + rb"*")
+
     depth = 0
     range_start = -1
     data_end = -1
     splits: list[tuple[int, int]] = []
-    for g, start, end in _markup(fileno, pattern):
+    for g, start, end, window in _markup(fileno, pattern):
         if range_start < 0:
             # Validate what precedes the first record before reading further (issue #79): a releases file is
             # tens of GB, and a record tag inside unsupported content (e.g. a container attribute value) must be
@@ -181,12 +244,18 @@ def _scan_records(
                 _check_leading_content(mm, range_start, tag, container)
             elif (g == close_group or g in bad_groups) and start > 0:
                 _check_leading_content(mm, start, tag, container)
-        if container_close >= 0 and (g == open_group or g == empty_group):
-            # Such as two dumps in one file. A range would hold the closing tag, and the worker that rejects it only
-            # runs once a load with --overwrite has dropped the existing tables (issue #328).
+        elif (
+            depth == 0
+            and start != data_end
+            and (g == open_group or g == empty_group)
+            and not whitespace.fullmatch(window, data_end, start)
+            and (pos := _find_misplaced_markup(window, data_end, start, container))
+        ):
+            # Such as two dumps in one file. A range would hold the markup, and the worker that rejects it only runs
+            # once a load with --overwrite has dropped the existing tables (issue #328).
             raise ValueError(
-                f"Unexpected <{tag.decode()}> at byte {start}: </{container.decode()}> at byte {container_close}"
-                " must come after the last record"
+                f"Unexpected markup at byte {pos}, before the <{tag.decode()}> record at byte {start}: "
+                f"{mm[pos : min(pos + 40, start)]!r}"
             )
         if g == open_group:
             depth += 1
@@ -203,9 +272,6 @@ def _scan_records(
                     f"Malformed or unterminated markup at byte {start}: "
                     f"{mm[start : start + 40]!r}"
                 )
-            # Inside a record, a nested element can have the container's name (issue #324).
-            if g == container_close_group and depth == 0:
-                container_close = start
             # A comment, CDATA section, processing instruction or DOCTYPE matched whole: no depth change.
             continue
         if depth == 0:

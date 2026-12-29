@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 import tracemalloc
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from functools import partial
 
@@ -68,6 +68,22 @@ def _rss_bytes() -> int:
         text=True,
     ).stdout
     return int(out) * 1024
+
+
+def _traced_peak(function: Callable[[], object]) -> int:
+    """The most bytes ``function`` held at once, as tracemalloc counts them."""
+    # Tracing may already be on (PYTHONTRACEMALLOC), with earlier allocations counted.
+    was_tracing = tracemalloc.is_tracing()
+    tracemalloc.start()
+    try:
+        before, _ = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        function()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+    return peak - before
 
 
 @pytest.mark.skipif(
@@ -782,34 +798,133 @@ class TestSplitFinderStrictValidation:
         )
 
     @pytest.mark.parametrize(
-        "between",
+        "before, markup",
         [
-            b"",
-            b"\n<items>",
-            b"\n<?xml version='1.0'?>\n<items a='b'>\n",
-            b"<!-- </items> --><other/>",
+            (b"", b"</items >"),
+            (b"", b"</items x>"),
+            (b"", b"</items"),
+            (b"", b"</items\xff>"),
+            (b"", "</items\u00a0>".encode()),
+            (b"", "</itemsé>".encode()),
+            (b"", b"</wrong>"),
+            (b"", b"</>"),
+            (b"", b"< /items>"),
+            (b"", b"<items>"),
+            (b"", b"<items a>"),
+            (b"\n<!-- </items> --><?p </items>?>\n", b"</items>"),
+            (b"text<![CDATA[</items>]]>", b"</items>"),
+            (b"<a b='>' c=\"'\"><a></a><c d='>'/></a>", b"</wrong>"),
+            (b"<a><items></items>", b"</items>"),
+            (b"<a>", b"</wrong>"),
+            (b"<a><b c='>'/></a>", b"</items>"),
+            (b"<a/>", b"<\\items>"),
+            (b"<a/>", b"<\\items"),
+            (b"", b"<a><items>"),
+            (b"", b"<!DOCTYPE <items>"),
+            (b"", b"<a b='"),
+            (b"", b"< items>"),
+            (b"", b"<\\items/>"),
+            (b"", b"<a\xff/>"),
+            (b"", b"<a b/>"),
+            (b"<?xml-stylesheet x?>", b"<?xml version='1.0'?>"),
         ],
-        ids=["no-root", "second-root", "second-document", "comment-and-element"],
+        ids=[
+            "closer",
+            "closer-with-attribute",
+            "unclosed-closer",
+            "invalid-utf8",
+            "non-name-character",
+            "longer-name",
+            "wrong-name",
+            "no-name",
+            "space-before-slash",
+            "missing-closer",
+            "missing-closer-bad-attribute",
+            "after-comment-and-pi",
+            "after-text-and-cdata",
+            "after-stray-elements",
+            "in-stray-element",
+            "wrong-name-in-stray-element",
+            "after-quoted-bracket",
+            "backslash-closer",
+            "unclosed-backslash-closer",
+            "missing-closer-in-stray-element",
+            "doctype",
+            "unclosed-quote",
+            "space-before-name",
+            "self-closing-backslash-closer",
+            "invalid-utf8-name",
+            "bad-attribute",
+            "xml-declaration",
+        ],
     )
     @pytest.mark.parametrize(
-        "record", [b"<item>2</item></items>", b"<item/></items>", b"<item>", b"<item/>"]
+        "second",
+        [b"\n<items>\n<item>2</item>\n</items>\n", b"<item/>"],
+        ids=["document", "record"],
     )
-    def test_record_after_container_closing_tag_raises_with_offset(
-        self, tmp_path, find_splits, between, record
+    def test_misplaced_markup_between_records_raises_with_offset(
+        self, tmp_path, find_splits, before, markup, second
     ):
-        """With another closer at the end, the split accepted these and left the failure to a parse worker, after a
-        load with --overwrite had dropped the existing tables (#328)."""
-        head = b"<items><item>1<items><item/></items></item>"
+        """With a good closer at the end, the split accepted these and left the failure to a parse worker, after a load
+        with --overwrite had dropped the existing tables (#328)."""
+        head = b"<items><item>1<items><item/></items></item>" + before
         f = tmp_path / "test.xml"
-        f.write_bytes(head + b"</items >" + between + record)
+        f.write_bytes(head + markup + second)
+        record = len(head + markup) + second.index(
+            b"<item>" if b"<item>" in second else b"<item/>"
+        )
 
         with pytest.raises(ValueError) as info:
             find_splits(str(f), 1)
 
-        assert str(info.value) == (
-            f"{f}: Unexpected <item> at byte {len(head) + 9 + len(between)}: "
-            f"</items> at byte {len(head)} must come after the last record"
+        assert str(info.value).startswith(
+            f"{f}: Unexpected markup at byte {len(head)}, before the <item> record at byte {record}: "
         )
+
+    @pytest.mark.parametrize(
+        "between",
+        [
+            b" \t\r\n",
+            b"<!-- </items> <items> --><?p </items>?>",
+            b"text",
+            b"<other/>",
+            b"<other a='>' b=\"/>'\">x<items></items><items/><other></other ></other>",
+            b"<![CDATA[</items>]]>",
+        ],
+        ids=["whitespace", "comment-and-pi", "text", "empty", "nested", "cdata"],
+    )
+    def test_other_content_between_records_is_left_to_the_workers(
+        self, tmp_path, find_splits, between
+    ):
+        """Workers skip comments and processing instructions, and name the stray content they reject."""
+        records = b"<item><items>1</items></item>" + between + b"<item/>"
+        f = tmp_path / "test.xml"
+        f.write_bytes(b"<items>" + records + b"</items>")
+
+        assert find_splits(str(f), 1 << 20) == [(7, 7 + len(records))]
+
+    @pytest.mark.parametrize(
+        "gap",
+        [
+            b"<a>" + b"<b/>" * 100_000 + b"</a>",
+            b"<a" + b" x='1'" * 300_000 + b"/>",
+            b"<a x='" + b">" * (2 << 20) + b"'/>",
+            b"<!--" + b"- " * (1 << 20) + b"-->text",
+            b" " * (2 << 20) + b"text",
+        ],
+        ids=["elements", "attributes", "long-value", "comment", "whitespace"],
+    )
+    def test_long_gap_is_checked_in_linear_time_and_bounded_memory(self, tmp_path, gap):
+        f = tmp_path / "test.xml"
+        f.write_bytes(b"<items><item/>" + gap + b"<item/></items>")
+
+        with _time_limit(10.0, "the check between two records"):
+            peak = _traced_peak(
+                partial(find_split_points, str(f), 1 << 30, "item", "items")
+            )
+
+        assert peak < 1 << 20
 
     @pytest.mark.parametrize("bad", [b"\0", b"\xff"], ids=["nul", "invalid-utf8"])
     @pytest.mark.parametrize("padding", range(4))
@@ -852,30 +967,16 @@ class TestSplitFinderStrictValidation:
         repetition: 4 MiB of whitespace took over 500 MiB."""
         f = tmp_path / "test.xml"
         f.write_bytes(b"<items><item/>" + tail)
-        # Tracing may already be on (PYTHONTRACEMALLOC), with earlier allocations counted.
-        was_tracing = tracemalloc.is_tracing()
-        tracemalloc.start()
-        try:
-            before, _ = tracemalloc.get_traced_memory()
-            tracemalloc.reset_peak()
-            assert find_split_points(str(f), 64, "item", "items") == [(7, 14)]
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            if not was_tracing:
-                tracemalloc.stop()
+        find = partial(find_split_points, str(f), 64, "item", "items")
 
-        assert peak - before < 1 << 20
+        assert find() == [(7, 14)]
+        assert _traced_peak(find) < 1 << 20
 
     @pytest.mark.parametrize(
         "content, bad",
         [
             (b"<items>\n<item>1</item>\n<item foo>2</item>\n</items>\n", b"<item foo"),
             (b"<items>\n<item>1</item foo>\n</items>\n", b"</item foo"),
-            (
-                b"<items>\n<item>1</item>\n</items foo>\n<items>\n<item/></items>",
-                b"</items foo",
-            ),
-            (b"<items>\n<item>1</item>\n</items<item/></items>", b"</items<"),
             (b"<items>\n<item>1</item>\n<!-- x\n<item>2</item>\n</items>\n", b"<!--"),
             (b"<items>\n<item><![CDATA[1</item>\n</items>\n", b"<![CDATA["),
             (
@@ -892,8 +993,6 @@ class TestSplitFinderStrictValidation:
         ids=[
             "start-tag",
             "end-tag",
-            "container-end-tag",
-            "unclosed-container-end-tag",
             "comment",
             "cdata",
             "doctype",

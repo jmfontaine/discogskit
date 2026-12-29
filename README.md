@@ -171,8 +171,10 @@ chunk being parsed and the content's line, counted from the chunk's first byte, 
 <artist> records may appear in <artists>`. Two more things stop the run, with a byte offset, before any of the dump's
 output is created or replaced: content before the first record, comments included, and anything after the last record
 other than the container's closing tag, whitespace, and well-formed comments and processing instructions. So a dump
-with a second XML declaration at its end, or with records after the container's closing tag, is rejected, with or
-without `--strict`.
+with a second XML declaration at its end is rejected, with or without `--strict`. Between two records, an XML
+declaration, a DOCTYPE, an unclosed or unmatched tag, or another start tag of the container stops the run just as early,
+with its byte offset. So a dump with another document after the first is rejected too, even when the first one's
+closing tag is missing, broken or has the wrong name.
 
 ### Memory
 
