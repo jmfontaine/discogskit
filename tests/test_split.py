@@ -516,12 +516,24 @@ class TestSplitFinderStrictValidation:
             find_splits(str(f), 64)
 
     def test_unclosed_record_at_eof_raises(self, tmp_path, find_splits):
-        """An element still open at end of file (missing closing tag, or a truncated file) must fail loudly."""
-        items = b"".join(f"<item>{i}</item>\n".encode() for i in range(30))
+        """An element still open at end of file (missing closing tag, or a truncated file) must fail loudly, saying
+        where the complete records end."""
+        items = b"<items>" + b"\n<item>1</item>" * 30
         f = tmp_path / "test.xml"
-        f.write_bytes(b"<items>\n" + items + b"<item>cut off here")
+        f.write_bytes(items + b"\n<item>cut off <item>here")
 
-        with pytest.raises(ValueError, match="unclosed"):
+        with pytest.raises(ValueError) as info:
+            find_splits(str(f), 64)
+
+        assert str(info.value) == (
+            f"{f}: 2 unclosed <item> element(s) at end of file, at or after byte {len(items)}"
+        )
+
+    def test_unclosed_first_record_raises_with_offset(self, tmp_path, find_splits):
+        f = tmp_path / "test.xml"
+        f.write_bytes(b"<items>\n<item>cut off here")
+
+        with pytest.raises(ValueError, match="at end of file, at or after byte 8$"):
             find_splits(str(f), 64)
 
     def test_trailing_self_closing_record_is_included(self, tmp_path, find_splits):

@@ -281,7 +281,10 @@ def _scan_records(
                 range_start = data_end
 
     if depth != 0:
-        raise ValueError(f"{depth} unclosed <{tag.decode()}> element(s) at end of file")
+        # The end of the last complete record, or the start of the first record when none is complete.
+        raise ValueError(
+            f"{depth} unclosed <{tag.decode()}> element(s) at end of file, at or after byte {max(range_start, data_end)}"
+        )
     if range_start < 0:
         raise ValueError(f"No <{tag.decode()}> elements found")
     if range_start < data_end:
