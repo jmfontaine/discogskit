@@ -24,9 +24,11 @@ from discogskit import pipeline
 from discogskit.cli import app
 from discogskit.decompress import DecompressError
 from discogskit.entities import ENTITIES
-from discogskit.entities._def import ChunkArgs
+from discogskit.entities._def import ChunkArgs, EntityDef
 from discogskit.entities._worker import extract_chunk_to_ipc
 from discogskit.writers import OutputExistsError
+from discogskit.writers.jsonl import JSONLWriter
+from discogskit.writers.parquet import ParquetWriter
 from tests.conftest import (
     ARTISTS_XML,
     LABELS_XML,
@@ -589,6 +591,47 @@ class TestExistingOutputCheckedUpFront:
             [*(f"{table}.jsonl.gz" for table in tables), "notes.txt"]
         )
         assert (labels_dir / "notes.txt").read_text() == "keep me"
+
+
+class TestOutputAppearingDuringTheRun:
+    """Without --overwrite, a file that appears after staging is never replaced (#320)."""
+
+    @pytest.mark.parametrize("fmt", ["jsonl", "parquet"])
+    def test_file_at_a_destination_path_survives(
+        self, fmt: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        gz = _dump_gz(tmp_path, "artists", ARTISTS_XML)
+        out = tmp_path / "out"
+        entity_dir = out / "artists"
+        root, conflict, *rest = [
+            f"{table}.{fmt}" for table in ENTITIES["artists"].table_order
+        ]
+        writer_class = {"jsonl": JSONLWriter, "parquet": ParquetWriter}[fmt]
+        finalize = writer_class.finalize
+
+        def lose_the_race_then_finalize(
+            self: JSONLWriter | ParquetWriter, entity: EntityDef
+        ) -> None:
+            entity_dir.mkdir()
+            (entity_dir / conflict).write_bytes(b"sentinel\0")
+            finalize(self, entity)
+
+        monkeypatch.setattr(writer_class, "finalize", lose_the_race_then_finalize)
+        _widen_console(monkeypatch)
+        args = ["convert", str(gz), "-f", fmt, "--output", str(out)]
+        result = runner.invoke(app, [*args, "--parse-workers", "1", "--no-progress"])
+
+        output = unstyle(result.output)
+        assert result.exit_code == 1, output
+        assert (entity_dir / conflict).read_bytes() == b"sentinel\0"
+        assert sorted(p.name for p in entity_dir.iterdir()) == sorted([root, conflict])
+        (staging,) = [p for p in out.iterdir() if p != entity_dir]
+        assert sorted(p.name for p in staging.iterdir()) == sorted([conflict, *rest])
+        assert (
+            f"Error: Output file {entity_dir / conflict} already exists: it appeared during the run and was left "
+            f"unchanged. 1 of {len(rest) + 2} files were moved into {entity_dir}; the completed files not moved yet "
+            f"are in {staging}. Move them by hand, or run again with --overwrite.\n"
+        ) in output
 
 
 class TestUnwritableOutputCheckedUpFront:

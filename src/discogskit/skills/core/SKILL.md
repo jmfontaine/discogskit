@@ -153,6 +153,8 @@ Ctrl+C exits 130.
 | `Cannot detect entity from '<file>'` | The file name isn't `discogs_YYYYMMDD_<entity>.xml.gz`; rename it |
 | `two inputs for <entity>` / `same file given twice` | One dump per entity per run; split into several runs |
 | `Output files already exist in ...` / `Tables already exist in ...` | Pass `--overwrite`, or another `--output`, database or `--pg-schema` |
+| `Output file ... already exists: it appeared during the run` | Something else wrote it while `convert` ran; it's unchanged. The message names the `.partial-*` directory with the files not moved yet: move them by hand, or run again with `--overwrite` |
+| `Can't create table ... in schema ...` | Another session created that table, or a view or type has its name; none of that entity's tables was created or changed. Pass `--overwrite` to replace a table, or load into another schema |
 | `Can't overwrite tables in schema ...: other objects depend on them` | Your views or foreign keys use the tables; the message lists them. Drop them, or load into another schema |
 | `<name>.xml exists but wasn't written by discogskit` | A foreign `.xml` next to the dump; move it away (ask first) |
 | `unsupported compression '<codec>' for <format>` | Parquet takes `zstd`, `snappy`, `gzip`, `brotli`, `none`; JSONL `gzip`, `bzip2`, `none` |

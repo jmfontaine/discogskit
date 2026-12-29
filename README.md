@@ -195,10 +195,16 @@ Convert Discogs XML dumps into flat files.
 Each entity gets its own directory, e.g. `<output>/artists/artists.parquet`. Files are written to a temporary
 directory and moved into place, one at a time, only after all of them are complete. If a run fails before that
 point, no files appear under their final names and any previous output stays unchanged, including with
-`--overwrite`. Don't run two conversions of the same entity into the same output directory at once: their files can
-end up mixed. A process killed mid-run can leave an `<entity>.partial-*` directory behind; it's safe to delete. A
-failed run removes the output directory (and its parents) if it created them and they're still empty; directories
-that existed before stay.
+`--overwrite`. Without `--overwrite`, moving the files into place never replaces one either: if a file with the same
+name appeared during the run, the run leaves it unchanged, stops there and names it. On Linux and macOS, on a
+filesystem without hard links, such as exFAT and some network shares, `convert` without `--overwrite` copies each file
+into place instead of moving it. That takes longer and needs free space for a second copy of the file, and a copy that
+fails or is interrupted can leave an incomplete file in `<output>/<entity>/`; if it fails, the error names the file.
+
+Don't run two conversions of the same entity into the same output directory at once: their files can end up mixed. A
+process killed mid-run can leave an `<entity>.partial-*` directory behind; it's safe to delete. A failed run removes
+the output directory (and its parents) if it created them and they're still empty; directories that existed before
+stay.
 
 For JSONL, existing output means a `.jsonl`, `.jsonl.gz` or `.jsonl.bz2` file in `<output>/<entity>/`, whichever
 `--compression` the run uses, so a reader globbing `*.jsonl*` doesn't read two runs' files. For the same reason,
@@ -373,11 +379,12 @@ In PostgreSQL, tables are created in the current schema — the first existing s
 or the schema given with `--pg-schema` (which must already exist, unless `--pg-create-schema` is also passed).
 `--pg-schema` adds `search_path` to the libpq `options` of the write and index connections, after the options the DSN
 sets or, if it sets none, those in `PGOPTIONS`, so settings such as `-c maintenance_work_mem=4GB` apply to every
-connection. Without `--overwrite`, the load stops if any of its tables already exist there. With `--overwrite`, the
-existing tables are dropped and recreated, all in one transaction; if your own views or foreign keys depend on them, the
-load stops and lists those objects instead of dropping them. The write connections open before anything is dropped, so a
-load that can't open them (for example, when the server reaches `max_connections`) leaves the existing tables as they
-were.
+connection. Without `--overwrite`, the load stops if any of its tables already exist there, including one the role
+can't read or one another session creates just before the load creates its own, and creates none of that entity's
+tables. With `--overwrite`, the existing tables are dropped and recreated, all in one transaction; if your own views or
+foreign keys depend on them, the load stops and lists those objects instead of dropping them. The write connections open
+before anything is dropped, so a load that can't open them (for example, when the server reaches `max_connections`)
+leaves the existing tables as they were.
 
 `--pg-write-workers` splits each entity's tables into groups, one per worker, and writes each group on its own
 connection. An entity with fewer tables than workers gets one worker per table. With more than one worker, each group
@@ -385,8 +392,9 @@ commits separately, so a failed load can leave part of a chunk in some tables: t
 not the others. When one group fails, the load waits for the other groups to finish before it reports the error.
 After any failure, re-run the whole load with `--overwrite`.
 
-In SQLite, the tables are likewise dropped and recreated in one transaction: if a drop fails (e.g. with `--fk`, a
-table of your own references `artists` and has rows), the load stops and every table stays as it was. During the
+In SQLite, `--overwrite` likewise drops and recreates the tables in one transaction: if a drop fails (e.g. with `--fk`,
+a table of your own references `artists` and has rows), the load stops and every table stays as it was. Without it, an
+existing table stops the load, including one another connection creates just before the load creates its own. During the
 load, the file is in WAL journal mode with `synchronous=OFF`, for speed, so an OS crash or power loss mid-load can
 corrupt it. When the load finishes, discogskit sets `synchronous=FULL`, checkpoints the WAL into the database file,
 and switches the file back to the journal mode it had before (rollback-journal `delete` for a new file); a failed

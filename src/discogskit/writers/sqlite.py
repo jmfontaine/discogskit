@@ -12,8 +12,9 @@ enables querying them::
 
 Bulk loading uses WAL journal mode, synchronous=OFF, and one transaction per chunk for maximum throughput. Both are
 temporary: ``finalize()`` switches to synchronous=FULL, checkpoints the WAL into the database file, syncs the file,
-and restores the journal mode the file had before the load, since WAL mode persists in the file. ``setup()`` drops
-and creates the tables in one transaction, so a failing drop leaves every table in place.
+and restores the journal mode the file had before the load, since WAL mode persists in the file. ``setup()`` checks for
+existing tables, drops them (with overwrite only) and creates the new ones in one transaction, so without overwrite a
+table another connection just created stays, and a failing drop leaves every table in place.
 
 Connecting creates a missing database file, so the writer connects to a missing one only in ``setup()``, once the
 pipeline has checked its input: a run that fails before that leaves no file behind. Until then, a probe file shows
@@ -244,8 +245,8 @@ class SQLiteWriter:
             )
 
     def setup(self, entity: EntityDef) -> None:
-        """Apply PRAGMAs, drop/create tables."""
-        # Checked again here, before any destructive operation: tables can appear after the caller's own check().
+        """Apply PRAGMAs, drop (with overwrite) and create tables."""
+        # Checked again here, before changing the file: tables can appear after the caller's own check().
         self.check(entity)
         conn = self._connection()
         cur = conn.cursor()
@@ -267,14 +268,17 @@ class SQLiteWriter:
             ) from exc
 
         # Drop and recreate tables in one transaction, so a refused drop (e.g. a user table referencing the root
-        # table, with --fk) leaves every table as it was.
+        # table, with --fk) leaves every table as it was. IMMEDIATE takes the write lock now, so no other connection
+        # can create a table between the last check and the commit.
         t_ddl = time.perf_counter()
         root = entity.table_order[0]
         fk_col = entity.fk_column
-        cur.execute("BEGIN")
+        cur.execute("BEGIN IMMEDIATE")
         try:
-            for t in reversed(entity.table_order):
-                cur.execute(f"DROP TABLE IF EXISTS {_quote(t)}")
+            self.check(entity)
+            if self._overwrite:
+                for t in reversed(entity.table_order):
+                    cur.execute(f"DROP TABLE IF EXISTS {_quote(t)}")
             for t in entity.table_order:
                 ddl = generate_ddl(
                     t,

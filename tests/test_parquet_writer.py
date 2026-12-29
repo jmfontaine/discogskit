@@ -5,13 +5,16 @@ from __future__ import annotations
 import errno
 import os
 import re
+import shutil
+import sys
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING, BinaryIO
 
 import pyarrow.parquet as pq
 import pytest
 
-from discogskit.writers import _staging
+from discogskit.writers import OutputExistsError, _staging
 from discogskit.writers._staging import StagedFiles
 from discogskit.writers.parquet import ParquetWriter
 from tests.conftest import (
@@ -19,6 +22,15 @@ from tests.conftest import (
     fail_after_first_move,
     ipc_to_record_batches,
     needs_permissions,
+)
+
+if TYPE_CHECKING:
+    import pyarrow as pa
+
+    from discogskit.entities import EntityDef
+
+uses_hard_links = pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows renames files into place instead"
 )
 
 
@@ -172,7 +184,9 @@ class TestParquetWriter:
 
         monkeypatch.setattr(tempfile, "mkdtemp", vanishing_mkdtemp)
         with pytest.raises(OSError, match="Can't write output files into"):
-            StagedFiles(tmp_path / "out", "artists", ["artists.parquet"])
+            StagedFiles(
+                tmp_path / "out", "artists", ["artists.parquet"], overwrite=False
+            )
 
         assert len(attempts) == _staging._STAGING_ATTEMPTS
         assert list(tmp_path.iterdir()) == []
@@ -192,7 +206,7 @@ class TestParquetWriter:
                 )
 
         monkeypatch.setattr(Path, "mkdir", mkdir_lost_to_another_run)
-        staged = StagedFiles(out, "artists", ["artists.parquet"])
+        staged = StagedFiles(out, "artists", ["artists.parquet"], overwrite=False)
         monkeypatch.undo()
         assert staged.staging_dir.parent == out
         staged.discard()
@@ -203,7 +217,7 @@ class TestParquetWriter:
     def test_discard_skips_a_created_dir_another_run_already_removed(self, tmp_path):
         """Cleanup goes on to the parents when another run that failed removed a directory first."""
         out = tmp_path / "parent" / "out"
-        staged = StagedFiles(out, "artists", ["artists.parquet"])
+        staged = StagedFiles(out, "artists", ["artists.parquet"], overwrite=False)
         staged.staging_dir.rmdir()
         out.rmdir()
         staged.discard()
@@ -219,10 +233,10 @@ class TestParquetWriter:
         writer.setup(entity)
         writer.write_chunk(ipc_to_record_batches(ipc_dict))
 
-        def interrupt(src, dst):
+        def interrupt(source: Path, target: Path, *, overwrite: bool) -> None:
             raise KeyboardInterrupt
 
-        monkeypatch.setattr(os, "replace", interrupt)
+        monkeypatch.setattr(_staging, "_move", interrupt)
         try:
             with pytest.raises(KeyboardInterrupt):
                 writer.finalize(entity)
@@ -317,10 +331,10 @@ class TestParquetWriter:
         writer.setup(entity)
         writer.write_chunk(ipc_to_record_batches(ipc_dict))
 
-        def fail(src, dst):
+        def fail(source: Path, target: Path, *, overwrite: bool) -> None:
             raise OSError(18, "Invalid cross-device link")
 
-        monkeypatch.setattr(os, "replace", fail)
+        monkeypatch.setattr(_staging, "_move", fail)
         try:
             with pytest.raises(OSError, match="after 0 of"):
                 writer.finalize(entity)
@@ -329,6 +343,104 @@ class TestParquetWriter:
 
         (staging,) = out.iterdir()
         assert staging.name.startswith("artists.partial-")
+
+    @staticmethod
+    def _refuse_hard_links(monkeypatch: pytest.MonkeyPatch) -> None:
+        """Make ``os.link`` fail as it does on a filesystem without hard links."""
+
+        def refuse(src: Path, dst: Path) -> None:
+            raise OSError(errno.EPERM, os.strerror(errno.EPERM), str(src))
+
+        monkeypatch.setattr(os, "link", refuse)
+
+    def test_dangling_symlink_at_a_destination_path_survives(
+        self, tmp_path: Path
+    ) -> None:
+        """A symlink to a missing file is output too: moving a file there would replace the link (#320)."""
+        out = tmp_path / "out"
+        staged = StagedFiles(out, "artists", ["artists.parquet"], overwrite=False)
+        staged.path("artists.parquet").write_bytes(b"new")
+        link = out / "artists" / "artists.parquet"
+        link.parent.mkdir()
+        link.symlink_to(tmp_path / "missing")
+        with pytest.raises(OutputExistsError):
+            staged.commit()
+        staged.discard()
+
+        assert link.readlink() == tmp_path / "missing"
+        assert staged.path("artists.parquet").read_bytes() == b"new"
+
+    @uses_hard_links
+    def test_failed_copy_never_deletes_what_is_at_its_path(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        entity: EntityDef,
+        ipc_dict: dict[str, pa.Buffer],
+    ) -> None:
+        """On a filesystem without hard links, a file that replaced the copy before it failed survives (#320)."""
+        self._refuse_hard_links(monkeypatch)
+        out = tmp_path / "out"
+        published = out / "artists" / "artists.parquet"
+        writer = ParquetWriter(str(out))
+        writer.setup(entity)
+        writer.write_chunk(ipc_to_record_batches(ipc_dict))
+
+        def run_out_of_space(source: BinaryIO, target: BinaryIO, length: int) -> None:
+            target.write(source.read(10))
+            other = tmp_path / "other"
+            other.write_bytes(b"sentinel\0")
+            os.replace(other, published)
+            # Closing the copy then fails too, as it does on a full disk.
+            os.close(target.fileno())
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+        monkeypatch.setattr(shutil, "copyfileobj", run_out_of_space)
+        try:
+            with pytest.raises(
+                OSError, match=re.escape(f"an incomplete copy at {published}. ")
+            ):
+                writer.finalize(entity)
+        finally:
+            writer.close()
+
+        assert published.read_bytes() == b"sentinel\0"
+        (staging,) = [p for p in out.iterdir() if p != published.parent]
+        assert sorted(p.name for p in staging.iterdir()) == sorted(
+            f"{t}.parquet" for t in entity.table_order
+        )
+        assert pq.read_table(str(staging / "artists.parquet")).num_rows == 2
+
+    @uses_hard_links
+    def test_filesystem_without_hard_links(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        entity: EntityDef,
+        ipc_dict: dict[str, pa.Buffer],
+    ) -> None:
+        """Files are copied into place, still without replacing one that appeared after staging (#320)."""
+        self._refuse_hard_links(monkeypatch)
+        out = tmp_path / "out"
+        entity_dir = out / "artists"
+        entity_dir.mkdir(parents=True)
+        root, conflict, *rest = [f"{t}.parquet" for t in entity.table_order]
+
+        writer = ParquetWriter(str(out))
+        writer.setup(entity)
+        assert list(entity_dir.iterdir()) == []
+        writer.write_chunk(ipc_to_record_batches(ipc_dict))
+        (entity_dir / conflict).write_bytes(b"sentinel\0")
+        try:
+            with pytest.raises(OutputExistsError, match=re.escape(conflict)):
+                writer.finalize(entity)
+        finally:
+            writer.close()
+
+        assert (entity_dir / conflict).read_bytes() == b"sentinel\0"
+        assert pq.read_table(str(entity_dir / root)).num_rows == 2
+        (staging,) = [p for p in out.iterdir() if p != entity_dir]
+        assert sorted(p.name for p in staging.iterdir()) == sorted([conflict, *rest])
 
     def test_failed_run_does_not_disturb_concurrent_run(
         self, tmp_path, entity, ipc_dict

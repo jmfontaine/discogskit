@@ -50,7 +50,7 @@ class _FileWriter(ABC):
         ``OSError`` if the output directory can't take the files.
         """
         # First, so an entity directory that can't be listed either fails with the probe's error.
-        check_output_dir(self._output_dir, entity.name)
+        check_output_dir(self._output_dir, entity.name, overwrite=self._overwrite)
         entity_dir = self._output_dir / entity.name
 
         if not self._overwrite and entity_dir.exists():
@@ -126,5 +126,6 @@ class _FileWriter(ABC):
             self._output_dir,
             entity.name,
             [f"{table_name}{self._ext}" for table_name in entity.table_order],
+            overwrite=self._overwrite,
         )
         return self._staged

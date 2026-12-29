@@ -8,11 +8,13 @@ import signal
 import sqlite3
 import threading
 import time
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pytest
 
 from discogskit.entities import ENTITIES
+from discogskit.writers import sqlite
 from discogskit.writers.sqlite import SQLiteWriter
 from tests.conftest import (
     ARTISTS_XML,
@@ -25,6 +27,11 @@ from tests.conftest import (
     needs_permissions,
     parse_file,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from discogskit.entities import EntityDef
 
 
 @pytest.mark.parametrize("fk", [False, True], ids=["no-fk", "fk"])
@@ -326,6 +333,80 @@ class TestSQLiteWriter:
         conn = sqlite3.connect(db_path)
         assert conn.execute("SELECT count(*) FROM artists").fetchone() == (2,)
         conn.close()
+
+    def test_competing_creation_cannot_replace_the_tables(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entity: EntityDef
+    ) -> None:
+        """While setup() holds the write lock, and after it commits, another connection can't create a table (#320)."""
+        db_path = str(tmp_path / "test.db")
+        generate_ddl = sqlite.generate_ddl
+        root = entity.table_order[0]
+        competitor = sqlite3.connect(db_path, timeout=0)
+        blocked = []
+
+        def compete_then_generate(table_name: str, *args: Any, **kwargs: Any) -> str:
+            # Before the first CREATE TABLE, so the lock setup() takes up front is what stops the competitor.
+            if table_name == root:
+                with pytest.raises(sqlite3.OperationalError, match="locked"):
+                    competitor.execute(f"CREATE TABLE {root} (x INTEGER)")
+                blocked.append(root)
+            return generate_ddl(table_name, *args, **kwargs)
+
+        monkeypatch.setattr(sqlite, "generate_ddl", compete_then_generate)
+        writer = SQLiteWriter(db_path)
+        try:
+            writer.setup(entity)
+            assert blocked == [root]
+            with pytest.raises(sqlite3.OperationalError, match="already exists"):
+                competitor.execute(f"CREATE TABLE {root} (x INTEGER)")
+            columns = competitor.execute(f"SELECT * FROM {root}").description
+        finally:
+            competitor.close()
+            writer.close()
+        assert [c[0] for c in columns] == entity.schemas[root].names
+
+    @pytest.mark.parametrize("position", [0, -1], ids=["first", "last"])
+    def test_table_created_after_the_check_survives(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        entity: EntityDef,
+        position: int,
+    ) -> None:
+        """Another connection's table, committed before setup() locks the database, stops setup() (#320)."""
+        from discogskit.writers import OutputExistsError
+
+        db_path = str(tmp_path / "test.db")
+        table = entity.table_order[position]
+        writer = SQLiteWriter(db_path)
+        check = writer.check
+        checks = []
+
+        def check_then_lose_the_race(entity: EntityDef) -> None:
+            check(entity)
+            if not checks:
+                conn = sqlite3.connect(db_path)
+                conn.execute(f"CREATE TABLE {table} (x INTEGER)")
+                conn.execute(f"INSERT INTO {table} VALUES (42)")
+                conn.commit()
+                conn.close()
+            checks.append(entity.name)
+
+        monkeypatch.setattr(writer, "check", check_then_lose_the_race)
+        try:
+            with pytest.raises(OutputExistsError, match=rf"\(e\.g\. {table}\)"):
+                writer.setup(entity)
+        finally:
+            writer.close()
+
+        conn = sqlite3.connect(db_path)
+        tables = conn.execute("SELECT name FROM sqlite_master").fetchall()
+        rows = conn.execute(f"SELECT * FROM {table}").fetchall()
+        journal_mode = conn.execute("PRAGMA journal_mode").fetchone()
+        conn.close()
+        assert tables == [(table,)]
+        assert rows == [(42,)]
+        assert journal_mode == ("delete",)
 
     def test_overwrite_raises_when_tables_exist(self, tmp_path, entity, ipc_dict):
         """setup() raises OutputExistsError when tables exist and overwrite=False."""
