@@ -78,8 +78,10 @@ def _compile_pattern(tag: bytes, container: bytes) -> re.Pattern[bytes]:
     opener matched) but doesn't close properly — an unterminated comment/CDATA/PI, or a malformed start or end
     tag — so the caller can raise instead of guessing where it actually ends.
 
-    Comments and processing instructions use possessive quantifiers: otherwise the regex engine keeps a state for
-    every "-" or "?" in them to backtrack to, about 70 bytes each.
+    Comments and processing instructions are matched with ``.*?``, in constant memory: a repeated group would make the
+    regex engine keep a state for every "-" or "?" in them, about 70 bytes each. Don't make such a group possessive
+    instead: with a lookahead in it, CPython 3.11.4 fails to match valid markup
+    (https://github.com/python/cpython/issues/100061).
     """
     t = re.escape(tag)
     return re.compile(
@@ -96,10 +98,10 @@ def _compile_pattern(tag: bytes, container: bytes) -> re.Pattern[bytes]:
         + rb"(?:"
         + _XML_WS
         + rb"*(?P<container_close>>)|(?P<bad_container_close>(?![-.0-9:A-Z_a-z\x80-\xff])))"
-        + rb"|!(?:--(?:[^-]*+(?:-(?!->)[^-]*+)*+-->|(?P<bad_comment>))"
+        + rb"|!(?:--(?:(?s:.*?)-->|(?P<bad_comment>))"
         + rb"|\[CDATA\[(?:[^\]]*(?:\](?!\]>)[^\]]*)*\]\]>|(?P<bad_cdata>))"
         + rb"|DOCTYPE(?:[^\[>]*(?:\[[^\]]*\]\s*)?>|(?P<bad_doctype>)))"
-        + rb"|\?(?:[^?]*+(?:\?(?!>)[^?]*+)*+\?>|(?P<bad_pi>))"
+        + rb"|\?(?:(?s:.*?)\?>|(?P<bad_pi>))"
         + rb")"
     )
 
