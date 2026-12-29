@@ -70,9 +70,11 @@ Key design decisions
   ``BrokenProcessPool`` instead of waiting forever for the rest of the
   message. A parse error or a writer error reaches the main thread as soon
   as it happens. Writes queued behind a failed one are skipped.
-- **Stopping**: any failure (writer, parser, dead worker, Ctrl+C) kills the
-  parse workers, drops queued writes and waits for the in-flight write, so
-  the writer is idle before the caller closes it. On Ctrl+C, even one that
+- **Stopping**: a run that has written every chunk closes the workers' task
+  pipes, which ends them, and kills any still running after ``_EXIT_GRACE``.
+  Any failure (writer, parser, dead worker, Ctrl+C) kills the workers at
+  once, drops queued writes and waits for the in-flight write, so the
+  writer is idle before the caller closes it. On Ctrl+C, even one that
   lands during that wait after another failure, the writer's ``cancel()``
   first cancels the in-flight write, which may otherwise wait forever on a
   stalled database server.
@@ -566,14 +568,33 @@ def _start_parse_worker() -> _ParseWorker:
     return _ParseWorker(chunk=None, process=process, results=results, tasks=tasks)
 
 
+# Seconds idle parse workers get, together, to exit by themselves at the end of a run before they are killed.
+_EXIT_GRACE = 5.0
+
+
+def _finish_parse_workers(workers: list[_ParseWorker]) -> None:
+    """Let every worker, all idle, exit by itself, then stop those that haven't within ``_EXIT_GRACE``."""
+    for worker in workers:
+        # The worker returns once its task pipe ends.
+        worker.tasks.close()
+    deadline = time.monotonic() + _EXIT_GRACE
+    # On the sentinels, not with join(): a Ctrl+C that interrupts join() just as it reaps a worker loses its exit
+    # status, and close() then takes the worker for a running one.
+    running = {worker.process.sentinel for worker in workers}
+    while running and (remaining := deadline - time.monotonic()) > 0:
+        running.difference_update(wait(running, timeout=remaining))
+    _stop_parse_workers(workers)
+
+
 def _stop_parse_workers(workers: list[_ParseWorker]) -> None:
     """Kill every worker, busy or not, wait for it to exit and release its resources.
 
+    With SIGKILL: a worker can ignore SIGTERM, or handle it and carry on, and waiting for it would then never end.
     Each worker leaves ``workers`` once it has exited and before it's closed, so calling this again, even after an
-    interrupted call, never terminates a closed process.
+    interrupted call, never kills a closed process.
     """
     for worker in workers:
-        worker.process.terminate()
+        worker.process.kill()
     while workers:
         workers[-1].process.join()
         worker = workers.pop()
@@ -743,7 +764,7 @@ def _parse_and_write(
                     writes.append(write)
                 if worker.process.sentinel in ready:
                     raise _worker_died(worker)
-        _stop_parse_workers(workers)
+        _finish_parse_workers(workers)
         write_executor.shutdown()
     except BaseException as exc:
         # Restore the terminal before anything below waits.
@@ -757,10 +778,10 @@ def _parse_and_write(
         # Nothing will use what the workers are parsing: stop them now. Waiting
         # for them to exit comes after the in-flight write has stopped, so a
         # second Ctrl+C can't skip that wait; nor can one landing here, as
-        # _stop_parse_workers() below terminates any worker this misses.
+        # _stop_parse_workers() below kills any worker this misses.
         with suppress(KeyboardInterrupt):
             for worker in workers:
-                worker.process.terminate()
+                worker.process.kill()
         # Drop queued writes now, so none starts while the in-flight one stops.
         write_executor.shutdown(cancel_futures=True, wait=False)
         try:

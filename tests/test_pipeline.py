@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import dataclasses
 import errno
 import gzip
@@ -225,6 +226,12 @@ def _dying_mid_send_extract(args):
     return result._replace(
         tables={**result.tables, "padding": pa.py_buffer(bytes(_MID_SEND_BYTES))}
     )
+
+
+def _lingering_extract(args):
+    """The real parse step, in a worker that then takes far longer to exit than any run should wait."""
+    atexit.register(time.sleep, 120)
+    return extract_chunk_to_ipc(args)
 
 
 def _exiting_extract(args):
@@ -1455,6 +1462,186 @@ class TestPipelineRunParseWorkers:
             if isinstance(thread, _RefreshThread):
                 thread.join(timeout=2)
                 assert not thread.is_alive()
+
+    def test_worker_that_does_not_exit_is_killed_after_a_successful_run(
+        self, monkeypatch, tmp_path, artists_gz
+    ):
+        """A worker that can't exit by itself once every chunk is written must not hold up the run (#325)."""
+        from discogskit import pipeline
+        from discogskit.writers.jsonl import JSONLWriter
+
+        monkeypatch.setattr(pipeline, "_EXIT_GRACE", 0.5)
+        monkeypatch.setattr(pipeline, "extract_chunk_to_ipc", _lingering_extract)
+        writer = JSONLWriter(str(tmp_path / "out"))
+
+        try:
+            _run_or_fail_on_hang(_single_chunk_config(artists_gz), writer)
+        finally:
+            writer.close()
+
+        assert (tmp_path / "out" / "artists" / "artists.jsonl").exists()
+        assert multiprocessing.active_children() == []
+
+
+# Runs one conversion and reports how it ended, what is left of its workers and whether the XML lock is free. With
+# "handled", every process that imports it, parse workers included, handles SIGTERM without exiting. With "fail", the
+# writer fails while a worker is busy with another chunk.
+_SIGTERM_SCRIPT = """\
+import json
+import multiprocessing
+import signal
+import sys
+import time
+from pathlib import Path
+
+import discogskit
+from discogskit import pipeline
+from discogskit.entities._worker import extract_chunk_to_ipc
+from filelock import ReadWriteLock, Timeout
+from rich.console import Console
+
+gz_path, output_dir, report, sigterm, outcome = sys.argv[1:]
+marker_dir = Path(report).parent
+if sigterm == "handled":
+    signal.signal(signal.SIGTERM, lambda signum, frame: None)
+
+
+def busy_after_first_chunk(args):
+    try:
+        (marker_dir / "first-parsed").touch(exist_ok=False)
+    except FileExistsError:
+        (marker_dir / "busy").touch()
+        time.sleep(120)
+    return extract_chunk_to_ipc(args)
+
+
+class FailingWriter:
+    def cancel(self):
+        pass
+
+    def close(self):
+        pass
+
+    def finalize(self, entity):
+        pass
+
+    def setup(self, entity):
+        pass
+
+    def write_chunk(self, tables):
+        deadline = time.monotonic() + 30
+        while not (marker_dir / "busy").exists():
+            assert time.monotonic() < deadline, "no worker got busy"
+            time.sleep(0.01)
+        raise RuntimeError("disk full")
+
+
+def main():
+    if outcome == "fail":
+        pipeline.extract_chunk_to_ipc = busy_after_first_chunk
+        writer = FailingWriter()
+    else:
+        writer = discogskit.get_file_writer(output_dir, "jsonl")
+    config = discogskit.PipelineConfig(
+        chunk_mb=1,
+        entity="artists",
+        gz_path=Path(gz_path),
+        keep_xml=True,
+        parse_workers=2,
+        profile=False,
+        progress=False,
+        strict=False,
+        write_queue=2,
+    )
+    error = None
+    try:
+        discogskit.run(config, writer, console=Console(quiet=True))
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    finally:
+        writer.close()
+    children = [child.name for child in multiprocessing.active_children()]
+    lock = ReadWriteLock(gz_path.removesuffix(".gz") + ".lock", is_singleton=False)
+    try:
+        lock.acquire_write(blocking=False)
+        lock_free = True
+        lock.release()
+    except Timeout:
+        lock_free = False
+    finally:
+        lock.close()
+    Path(report).write_text(
+        json.dumps({"children": children, "error": error, "lock_free": lock_free})
+    )
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+
+@pytest.mark.parametrize("sigterm", ["handled", "ignored"])
+class TestPipelineRunSurvivingSigterm:
+    """#325: a run ends, and its parse workers with it, even when SIGTERM doesn't stop them."""
+
+    @staticmethod
+    def _run(tmp_path, gz_path, sigterm, outcome):
+        """Run ``_SIGTERM_SCRIPT`` in a process group of its own, killed as a whole past the deadline."""
+        script = tmp_path / "sigterm.py"
+        script.write_text(_SIGTERM_SCRIPT)
+        report = tmp_path / "report.json"
+        command = [
+            sys.executable,
+            script,
+            gz_path,
+            tmp_path / "out",
+            report,
+            sigterm,
+            outcome,
+        ]
+        if sigterm == "ignored":
+            # Ignored signals stay ignored across exec, in the script and in the processes it starts.
+            command = ["sh", "-c", 'trap "" TERM; exec "$@"', "sh", *command]
+        process = subprocess.Popen(
+            command,
+            cwd=tmp_path,
+            start_new_session=True,
+            stderr=subprocess.STDOUT,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            # Surviving workers hold the output pipe open, so this also waits for them.
+            output, _ = process.communicate(timeout=40)
+        except BaseException:
+            # Until the script is reaped, its process group id can't be reused.
+            if process.returncode is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+            raise
+        assert process.returncode == 0, output
+        return json.loads(report.read_text())
+
+    def test_failed_run_reports_the_original_error(self, tmp_path, sigterm):
+        gz_path = _many_artists_gz(tmp_path / "artists.xml.gz")
+
+        report = self._run(tmp_path, gz_path, sigterm, "fail")
+
+        assert (tmp_path / "busy").exists()
+        assert report == {
+            "children": [],
+            "error": "RuntimeError: disk full",
+            "lock_free": True,
+        }
+
+    def test_successful_run_publishes_its_output(self, tmp_path, artists_gz, sigterm):
+        report = self._run(tmp_path, artists_gz, sigterm, "succeed")
+
+        assert report == {"children": [], "error": None, "lock_free": True}
+        lines = (
+            (tmp_path / "out" / "artists" / "artists.jsonl").read_text().splitlines()
+        )
+        assert [json.loads(line)["name"] for line in lines] == ["Test", "Other"]
 
 
 # Calls run() at top level, as a script without a __main__ guard does. Only the script's own run writes the report:
