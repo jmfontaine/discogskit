@@ -409,6 +409,10 @@ Every connection uses UTF-8, the encoding of the text discogskit sends: a differ
 connection pooler, still gives a write connection another encoding, the load stops before it drops or creates any of the
 entity's tables.
 
+Load into a database whose own encoding is UTF-8 (`SHOW server_encoding` prints `UTF8`). In one with another encoding,
+such as `LATIN1`, text that encoding can't represent, such as `東京`, stops the load partway through, after `--overwrite`
+has already dropped the existing tables.
+
 `--pg-write-workers` splits each entity's tables into groups, one per worker, and writes each group on its own
 connection. An entity with fewer tables than workers gets one worker per table. With more than one worker, each group
 commits separately, so a failed load can leave part of a chunk in some tables: those of the groups that committed, but
