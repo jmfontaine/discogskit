@@ -370,19 +370,40 @@ def test_namespaced_line_past_65535_is_approximate_when_expat_fails(tmp_path):
         parse_file(f, "artists")
 
 
-def test_namespaced_element_in_nested_container_is_not_a_record(tmp_path):
-    """Only children of the chunk's container are records; one nested in a same-named element is record content."""
+@pytest.mark.parametrize("strict", [True, False])
+def test_record_in_nested_container_is_not_a_record(tmp_path, strict: bool):
+    """Only children of the chunk's container are records; one nested in a same-named element is record content, which
+    the outer record's parser reports with --strict. It was loaded as a record of its own, before the outer one, even
+    when its id was another record's (#324)."""
     xml = (
-        "<artist><id>1</id><name>A</name>"
-        '<artists><thing xmlns="urn:inner"/><artist><id>2</id></artist></artists>'
-        "</artist>\n"
+        "<artist><id>1</id>"
+        '<artists><thing xmlns="urn:inner"/><artist><id>2</id><name>Inner</name>'
+        '<aliases><name id="20">Inner alias</name></aliases></artist></artists>'
+        '<name>Outer</name><aliases><name id="10">Outer alias</name></aliases></artist>\n'
+        '<artist><id>2</id><name>Real</name><aliases><name id="30">Real alias</name></aliases></artist>\n'
     )
     f = tmp_path / "artists.xml"
     f.write_text(xml)
+    args = ChunkArgs(
+        end=os.path.getsize(f),
+        entity="artists",
+        file_path=str(f),
+        start=0,
+        strict=strict,
+    )
 
-    ipc_dict = parse_file(f, "artists")
+    result = extract_chunk_to_ipc(args)
 
-    assert 1 in ipc_to_tables(ipc_dict, SCHEMAS)["artists"].column("id").to_pylist()
+    assert result.unknown == (["artists"] if strict else [])
+    tables = ipc_to_tables(result.tables, SCHEMAS)
+    assert tables["artists"].select(["id", "name"]).to_pylist() == [
+        {"id": 1, "name": "Outer"},
+        {"id": 2, "name": "Real"},
+    ]
+    assert tables["artist_aliases"].to_pylist() == [
+        {"alias_id": 10, "artist_id": 1, "name": "Outer alias"},
+        {"alias_id": 30, "artist_id": 2, "name": "Real alias"},
+    ]
 
 
 @pytest.mark.parametrize("entity_name", sorted(PLAIN_RECORDS))
@@ -581,7 +602,7 @@ class TestRecordErrorContext:
         [
             # lxml skips a namespaced <artist>, so it isn't a record.
             b'<artist xmlns="urn:x"><id>1</id></artist>\n',
-            # lxml parses an <artist> under a nested <artists> as a record, before the record holding it.
+            # An <artist> under a nested <artists> is the outer record's content, not a record.
             b"<artist><id>1</id><x><artists><artist><id>2</id></artist></artists></x></artist>\n",
             # expat rejects this attribute name, which lxml accepts; lxml's own line is exact this early.
             '<artist \U00010000="x"><id>1</id></artist>\n'.encode(),
@@ -595,8 +616,8 @@ class TestRecordErrorContext:
             f"Invalid <artist> record in {file} at chunk line 2 (chunk bytes {start}-{end}, id='abc'): "
         )
 
-    def test_element_line_unknown_in_a_record_holding_records(self, tmp_path):
-        """The worker cleared the inner record, so counting elements would name the wrong line (#96)."""
+    def test_element_line_after_a_nested_container(self, tmp_path):
+        """The worker cleared the inner record, so the line of an element after it was unknown (#96, #324)."""
         chunk = (
             b'<release id="7">\n'
             b'<x><releases><release id="8"><title>a</title></release></releases></x>\n'
@@ -606,7 +627,7 @@ class TestRecordErrorContext:
         file, start, end, message = _extract_error(tmp_path, "releases", chunk)
         assert message == (
             f"Invalid <release> record in {file} at chunk line 1 (chunk bytes {start}-{end}, id='7'):"
-            " <sub_tracks> nested in sub-track '1a' of track '1' at chunk line unknown"
+            " <sub_tracks> nested in sub-track '1a' of track '1' at chunk line 4"
         )
 
 
