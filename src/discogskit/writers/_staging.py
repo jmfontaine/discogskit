@@ -207,20 +207,25 @@ def _probe(
     try:
         fd, name = tempfile.mkstemp(dir=directory, prefix=".discogskit-probe-")
         os.close(fd)
-        probe = Path(name)
+        probes = [Path(name)]
         try:
             if final_dir is not None:
-                target = final_dir / probe.name
+                probes.append(final_dir / probes[0].name)
                 # The exact call commit() makes, so a cross-filesystem or permission failure shows up here too.
-                _move(probe, target, overwrite=overwrite)
-                probe = target
+                try:
+                    _move(*probes, overwrite=overwrite)
+                except FileExistsError:
+                    probes.pop()  # The file already there isn't this probe.
+                    raise
         finally:
-            probe.unlink(missing_ok=True)
+            # Both paths: a move that fails part-way can leave a file at either.
+            for probe in probes:
+                probe.unlink(missing_ok=True)
     except OSError as exc:
-        # strerror, not the exception: its paths are the probe's, which mean nothing to the user.
-        raise OSError(
-            f"Can't write output files into {shown}: {exc.strerror or exc}"
-        ) from exc
+        # The error code's own text, not the exception's: the paths there are the probe's, which mean nothing to the
+        # user.
+        reason = os.strerror(exc.errno) if exc.errno else exc
+        raise OSError(f"Can't write output files into {shown}: {reason}") from exc
 
 
 # Times to create the staging directory when another run's cleanup removes a directory it needs first.

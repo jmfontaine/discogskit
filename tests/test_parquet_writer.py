@@ -412,6 +412,52 @@ class TestParquetWriter:
         assert pq.read_table(str(staging / "artists.parquet")).num_rows == 2
 
     @uses_hard_links
+    def test_failed_probe_copy_leaves_nothing_behind(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entity: EntityDef
+    ) -> None:
+        """check() removes its probe from the entity directory even if copying it there fails, as on a full disk (#320)."""
+        self._refuse_hard_links(monkeypatch)
+        entity_dir = tmp_path / "out" / "artists"
+        entity_dir.mkdir(parents=True)
+
+        def run_out_of_space(source: BinaryIO, target: BinaryIO, length: int) -> None:
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+        monkeypatch.setattr(shutil, "copyfileobj", run_out_of_space)
+        writer = ParquetWriter(str(tmp_path / "out"))
+        with pytest.raises(OSError) as excinfo:
+            writer.check(entity)
+        writer.close()
+
+        assert str(excinfo.value) == (
+            f"Can't write output files into {entity_dir}: {os.strerror(errno.ENOSPC)}"
+        )
+        assert [p.name for p in (tmp_path / "out").iterdir()] == ["artists"]
+        assert list(entity_dir.iterdir()) == []
+
+    @uses_hard_links
+    def test_file_already_at_the_probe_path_survives(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entity: EntityDef
+    ) -> None:
+        """check() fails without deleting a file that already has its probe's name (#320)."""
+        entity_dir = tmp_path / "out" / "artists"
+        entity_dir.mkdir(parents=True)
+        link = os.link
+
+        def link_after_losing_the_race(src: Path, dst: Path) -> None:
+            dst.write_bytes(b"sentinel\0")
+            link(src, dst)
+
+        monkeypatch.setattr(os, "link", link_after_losing_the_race)
+        writer = ParquetWriter(str(tmp_path / "out"))
+        with pytest.raises(OSError, match="Can't write output files into"):
+            writer.check(entity)
+        writer.close()
+
+        assert [p.read_bytes() for p in entity_dir.iterdir()] == [b"sentinel\0"]
+        assert [p.name for p in (tmp_path / "out").iterdir()] == ["artists"]
+
+    @uses_hard_links
     def test_filesystem_without_hard_links(
         self,
         monkeypatch: pytest.MonkeyPatch,
