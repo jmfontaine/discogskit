@@ -168,8 +168,10 @@ Only records and whitespace may appear directly in a dump's container (`<artists
 records. Anything else between two records, such as an element, text or a namespaced record like `<artist
 xmlns="urn:x">`, stops the run, since discogskit would drop it. The error names the `.xml` file, the byte range of the
 chunk being parsed and the content's line, counted from the chunk's first byte, e.g. `text 'STRAY' on line 120; only
-<artist> records may appear in <artists>`. Content before the first record, comments included, and such content after
-the last stop the run too, with its byte offset.
+<artist> records may appear in <artists>`. Two more things stop the run, with a byte offset, before any of the dump's
+output is created or replaced: content before the first record, comments included, and anything after the last record
+other than the container's closing tag, whitespace, and well-formed comments and processing instructions. So a dump
+with a second XML declaration at its end is rejected, with or without `--strict`.
 
 ### Memory
 

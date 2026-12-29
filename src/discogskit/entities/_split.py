@@ -17,8 +17,8 @@ instructions and DOCTYPE declarations are matched and skipped whole, since they 
 isn't a real element. Anything that starts like one of those constructs but doesn't close — an unterminated
 comment, a malformed start tag, a stray or missing closing tag — is a hard error, as is anything before the first
 record other than XML whitespace, an XML 1.0 UTF-8 declaration at byte 0 and the container's bare start tag, and
-anything after the last record other than whitespace, a comment, a processing instruction, and exactly one
-occurrence of the container's own closing tag: we fail loudly instead of guessing what unrecognized content means
+anything after the last record other than whitespace, well-formed comments and processing instructions, and exactly
+one occurrence of the container's own closing tag: we fail loudly instead of guessing what unrecognized content means
 or silently dropping it.
 Each returned chunk ``[start, end)`` is guaranteed to contain only complete top-level elements, so workers can wrap
 the bytes in an XML envelope and parse them as a document.
@@ -26,6 +26,7 @@ the bytes in an XML envelope and parse them as a document.
 
 from __future__ import annotations
 
+import codecs
 import mmap
 import re
 from typing import TYPE_CHECKING
@@ -37,21 +38,26 @@ if TYPE_CHECKING:
 # inside a value is never mistaken for the end of the tag.
 _ATTRS = rb"(?:\s+[^\s=/>]+\s*=\s*(?:\"[^\"]*\"|'[^']*'))*\s*"
 
-# The constructs allowed around the container's closing tag after the last record, each matched whole. The main
-# scan in ``_compile_pattern`` matches these, CDATA sections and DOCTYPE declarations with its own inline copies.
-_COMMENT = rb"<!--(?:[^-]*(?:-(?!->)[^-]*)*-->)"
-_PI = rb"<\?(?:[^?]*(?:\?(?!>)[^?]*)*\?>)"
-
 # XML's own whitespace production (S ::= (#x20 | #x9 | #xD | #xA)+), not Python's broader \s (which also matches
 # \f and \v, neither of which XML allows).
 _XML_WS = rb"[\x20\x09\x0d\x0a]"
 
-# What may surround the container's closing tag: whitespace, comments and processing instructions. After the closer
-# that's XML's ``Misc`` production; before it, a CDATA section or DOCTYPE would be content no chunk carries or
-# markup XML doesn't allow there. Each repetition consumes exactly one whitespace byte so no two ways of matching
-# the same bytes exist: with ``\s+`` instead, a failed match tried every way to split a whitespace run, which took
-# exponential time in its length (issue #104).
-_MISC = rb"(?:" + _XML_WS + rb"|" + _COMMENT + rb"|" + _PI + rb")*"
+# How much of a comment or processing instruction after the last record is copied out of the mapping and decoded at a
+# time. At least 4, the longest UTF-8 character.
+_CHECK_BYTES = 64 * 1024
+
+# What XML 1.0's Char production leaves out of the characters valid UTF-8 can encode.
+_NOT_CHAR = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+
+# XML 1.0's NameStartChar production, and the characters outside its NameChar production.
+_NAME_START_CHARS = (
+    ":A-Z_a-z\xc0-\xd6\xd8-\xf6\xf8-\u02ff\u0370-\u037d\u037f-\u1fff\u200c\u200d\u2070-\u218f\u2c00-\u2fef"
+    "\u3001-\ud7ff\uf900-\ufdcf\ufdf0-\ufffd\U00010000-\U000effff"
+)
+_NAME_START = re.compile(f"[{_NAME_START_CHARS}]")
+_NOT_NAME_CHAR = re.compile(
+    f"[^{_NAME_START_CHARS}\\-.0-9\xb7\u0300-\u036f\u203f\u2040]"
+)
 
 # How far the record scan reads through one mapping of the file before it unmaps it and goes on through a fresh one.
 # A mapping's pages count towards the process's resident set (RSS) until it's unmapped, so scanning the 62.7 GB
@@ -70,6 +76,9 @@ def _compile_pattern(tag: bytes) -> re.Pattern[bytes]:
     A `bad_*` group fires when a construct recognizably starts (the tag name boundary is right, or the construct
     opener matched) but doesn't close properly — an unterminated comment/CDATA/PI, or a malformed start or end
     tag — so the caller can raise instead of guessing where it actually ends.
+
+    Comments and processing instructions use possessive quantifiers: otherwise the regex engine keeps a state for
+    every "-" or "?" in them to backtrack to, about 70 bytes each.
     """
     t = re.escape(tag)
     return re.compile(
@@ -81,10 +90,10 @@ def _compile_pattern(tag: bytes) -> re.Pattern[bytes]:
         + rb"|/"
         + t
         + rb"(?:\s*(?P<close>>)|(?P<bad_close>(?![^\s>])))"
-        + rb"|!(?:--(?:[^-]*(?:-(?!->)[^-]*)*-->|(?P<bad_comment>))"
+        + rb"|!(?:--(?:[^-]*+(?:-(?!->)[^-]*+)*+-->|(?P<bad_comment>))"
         + rb"|\[CDATA\[(?:[^\]]*(?:\](?!\]>)[^\]]*)*\]\]>|(?P<bad_cdata>))"
         + rb"|DOCTYPE(?:[^\[>]*(?:\[[^\]]*\]\s*)?>|(?P<bad_doctype>)))"
-        + rb"|\?(?:[^?]*(?:\?(?!>)[^?]*)*\?>|(?P<bad_pi>))"
+        + rb"|\?(?:[^?]*+(?:\?(?!>)[^?]*+)*+\?>|(?P<bad_pi>))"
         + rb")"
     )
 
@@ -279,17 +288,85 @@ def _check_leading_content(
         )
 
 
-def _trailing_content_pattern(container: bytes) -> re.Pattern[bytes]:
-    """Compile a pattern for exactly what may follow the last record: the container's own closing tag — not any
-    tag, not duplicated, not missing — preceded and followed by whitespace, comments and processing instructions.
-    """
-    return re.compile(_MISC + rb"</" + re.escape(container) + _XML_WS + rb"*>" + _MISC)
+def _trailing_error(tag: bytes, pos: int, what: str) -> ValueError:
+    return ValueError(
+        f"Malformed XML after the last <{tag.decode()}> record at byte {pos}: {what}"
+    )
+
+
+def _find_char(
+    mm: mmap.mmap, start: int, end: int, tag: bytes, pattern: re.Pattern[str]
+) -> tuple[int, str] | None:
+    """Return the byte offset and value of the first character in ``[start, end)`` that ``pattern``, which matches
+    one character, matches, or None. Raises if it reaches bytes that aren't UTF-8 first."""
+    while start < end:
+        piece = mm[start : min(start + _CHECK_BYTES, end)]
+        try:
+            # Unless this is the last piece, a character cut by its end is left for the next one.
+            text, used = codecs.utf_8_decode(piece, "strict", start + len(piece) == end)
+        except UnicodeDecodeError as exc:
+            raise _trailing_error(tag, start + exc.start, "invalid UTF-8") from exc
+        if match := pattern.search(text):
+            return start + len(text[: match.start()].encode()), match.group()
+        start += used
+    return None
+
+
+def _check_chars(mm: mmap.mmap, start: int, end: int, tag: bytes) -> None:
+    """Raise unless ``[start, end)`` is UTF-8 and holds only characters XML allows."""
+    if found := _find_char(mm, start, end, tag, _NOT_CHAR):
+        pos, char = found
+        raise _trailing_error(
+            tag, pos, f"character U+{ord(char):04X}, which XML doesn't allow"
+        )
+
+
+def _check_comment(mm: mmap.mmap, start: int, tag: bytes) -> int:
+    """Raise unless the comment at ``start`` is well-formed; return the offset right after it."""
+    # The main scan found its "-->", so there is a "--"; the first one must be that "-->".
+    close = mm.find(b"--", start + 4)
+    if mm[close : close + 3] != b"-->":
+        raise _trailing_error(tag, close, "'--' inside a comment")
+    _check_chars(mm, start + 4, close, tag)
+    return close + 3
+
+
+def _check_pi(mm: mmap.mmap, start: int, tag: bytes) -> int:
+    """Raise unless the processing instruction at ``start`` is well-formed; return the offset right after it."""
+    name = start + 2
+    # The main scan found this "?>".
+    close = mm.find(b"?>", name)
+    _check_chars(mm, name, close, tag)
+    space = re.compile(_XML_WS).search(mm, name, close)
+    name_end = close if space is None else space.start()
+    if re.compile(rb"[xX][mM][lL]").fullmatch(mm, name, name_end):
+        raise _trailing_error(
+            tag,
+            name,
+            f"the name '{mm[name:name_end].decode()}' is reserved for the XML declaration, which is only allowed at"
+            " the start of the file",
+        )
+    # The name is valid UTF-8, so only a character cut by the slice's end is ignored.
+    first = mm[name : min(name + 4, name_end)].decode(errors="ignore")
+    bad = None if _NAME_START.match(first) else name
+    if bad is None and (found := _find_char(mm, name, name_end, tag, _NOT_NAME_CHAR)):
+        bad = found[0]
+    if bad is not None:
+        raise _trailing_error(tag, bad, "a processing instruction without a valid name")
+    return close + 2
 
 
 def _check_trailing_content(
     mm: mmap.mmap, data_end: int, tag: bytes, container: bytes
 ) -> None:
-    """Raise unless what follows the last record is exactly the container's closing tag, once.
+    """Raise unless what follows the last record is exactly the container's closing tag, once, with nothing around it
+    but whitespace and well-formed comments and processing instructions.
+
+    After the closer that's XML's ``Misc`` production; before it, a CDATA section or DOCTYPE would be content no
+    chunk carries or markup XML doesn't allow there. No chunk carries the comments and processing instructions
+    either, so no worker's parser ever checks them: this does, against XML 1.0's grammar (issue #328). It reads the
+    mapping in place and decodes it in slices of ``_CHECK_BYTES``, where expat and libxml2 would each buffer a whole
+    comment however small the pieces they are fed.
 
     A missing closer looks like a file truncated right at a record boundary — the likeliest and most dangerous
     way this check can be wrong, since nothing else here would catch it. A different or repeated tag name, or
@@ -297,9 +374,23 @@ def _check_trailing_content(
     content would mean, only at what the splitter can and cannot classify.
     """
     length = len(mm)
-    match = _trailing_content_pattern(container).match(mm, data_end, length)
-    end = match.end() if match is not None else -1
-    if end != length:
+    closer = re.compile(rb"</" + re.escape(container) + _XML_WS + rb"*>")
+    whitespace = re.compile(_XML_WS + rb"+")
+    closed = False
+    pos = data_end
+    while pos < length:
+        if match := whitespace.match(mm, pos):
+            pos = match.end()
+        elif mm[pos : pos + 4] == b"<!--":
+            pos = _check_comment(mm, pos, tag)
+        elif mm[pos : pos + 2] == b"<?":
+            pos = _check_pi(mm, pos, tag)
+        elif not closed and (match := closer.match(mm, pos)):
+            closed = True
+            pos = match.end()
+        else:
+            break
+    if pos != length or not closed:
         trailing = mm[data_end : min(length, data_end + 40)]
         raise ValueError(
             f"Expected </{container.decode()}> after the last <{tag.decode()}> record at byte {data_end}, "

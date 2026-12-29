@@ -1256,6 +1256,49 @@ class TestStrict:
         assert self._published(target, tmp_path)
 
 
+class TestMalformedXmlAfterTheLastRecord:
+    """No parse worker reads what follows the last record, so a run published output from a malformed dump (#328)."""
+
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize("target", TestStrict._TARGETS)
+    def test_fails_before_touching_the_output(
+        self, monkeypatch: pytest.MonkeyPatch, strict: bool, target: str, tmp_path: Path
+    ) -> None:
+        _widen_console(monkeypatch)
+        good_dir, bad_dir = tmp_path / "good", tmp_path / "bad"
+        good_dir.mkdir()
+        bad_dir.mkdir()
+        good = write_dump(good_dir / _ENTITY_FILE, "artists", ARTISTS_XML)
+        head = b"<artists><artist><id>9</id></artist></artists>\n<!-- "
+        bad = bad_dir / _ENTITY_FILE
+        bad.write_bytes(gzip.compress(head + b"\0 -->\n"))
+        output = tmp_path / ("out.db" if target == "sqlite" else "out")
+
+        def output_bytes() -> dict[Path, bytes]:
+            paths = [output, *output.rglob("*")]
+            return {path: path.read_bytes() for path in paths if path.is_file()}
+
+        def run_bad(*options: str) -> None:
+            args = [*TestStrict._args(target, bad, tmp_path), *options]
+            result = runner.invoke(app, [*args, "--strict"] if strict else args)
+            message = unstyle(result.output)
+            assert result.exit_code == 1, message
+            assert (
+                f"{bad.with_suffix('')}: Malformed XML after the last <artist> record at byte {len(head)}: "
+                in message
+            )
+
+        run_bad()
+        assert not output.exists()
+
+        result = runner.invoke(app, TestStrict._args(target, good, tmp_path))
+        assert result.exit_code == 0, unstyle(result.output)
+        before = output_bytes()
+        assert before
+        run_bad("--overwrite")
+        assert output_bytes() == before
+
+
 class TestFailedRunLeavesNoNewOutput:
     """A failed run removes the database file or output directory it created and left empty (#194), never one that
     existed before."""

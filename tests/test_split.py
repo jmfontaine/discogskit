@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+import tracemalloc
 from collections.abc import Generator
 from contextlib import contextmanager
 from functools import partial
@@ -694,6 +695,146 @@ class TestSplitFinderStrictValidation:
 
         with pytest.raises(ValueError, match="Expected </items>"):
             find_splits(str(f), 64)
+
+    @pytest.mark.parametrize(
+        "markup",
+        [
+            b"<!---->",
+            b"<!-- a - b -->",
+            "<!-- \t\r\n\x7f é € \U0001f3b5 -->".encode(),
+            b"<!-- <?xml version='1.0'?> </items> -->",
+            b"<?p?>",
+            b"<?xml-stylesheet href='a.xsl'?>",
+            b"<?_a:b.c-1 -- ? > <x> ?>",
+            "<?\u0370\u00b7 é?>".encode(),
+        ],
+        ids=[
+            "empty-comment",
+            "lone-hyphen",
+            "comment-characters",
+            "markup-in-comment",
+            "target-only-pi",
+            "xml-prefixed-pi",
+            "pi-punctuation",
+            "non-ascii-pi-target",
+        ],
+    )
+    def test_valid_markup_is_accepted_on_both_sides_of_the_closer(
+        self, tmp_path, find_splits, markup
+    ):
+        record = b"<item>1</item>"
+        f = tmp_path / "test.xml"
+        f.write_bytes(b"<items>" + record + markup + b"</items>" + markup)
+
+        assert find_splits(str(f), 64) == [(7, 7 + len(record))]
+
+    @pytest.mark.parametrize("before_closer", [True, False], ids=["before", "after"])
+    @pytest.mark.parametrize(
+        "markup, offset, what",
+        [
+            (b"<!-- a\0b -->", 6, "character U+0000"),
+            (b"<?pi \x1f?>", 5, "character U+001F"),
+            ("<!-- é\uffff -->".encode(), 7, "character U+FFFF"),
+            (b"<!-- bad -- comment -->", 9, "'--' inside a comment"),
+            (b"<!-- bad --->", 9, "'--' inside a comment"),
+            (b"<!-- \xff -->", 5, "invalid UTF-8"),
+            (b"<!-- caf\xc3-->", 8, "invalid UTF-8"),
+            (b"<?pi \xed\xa0\x80?>", 5, "invalid UTF-8"),
+            (b'<?xml version="1.0"?>', 2, "the name 'xml'"),
+            (b"<?XmL x?>", 2, "the name 'XmL'"),
+            (b"<??>", 2, "a processing instruction without a valid name"),
+            (b"<? pi?>", 2, "a processing instruction without a valid name"),
+            (b"<?1pi?>", 2, "a processing instruction without a valid name"),
+            (b"<?p$i x?>", 3, "a processing instruction without a valid name"),
+        ],
+        ids=[
+            "nul-in-comment",
+            "control-character-in-pi",
+            "noncharacter",
+            "double-hyphen",
+            "hyphen-before-comment-end",
+            "invalid-utf8",
+            "truncated-utf8",
+            "utf8-surrogate",
+            "second-xml-declaration",
+            "reserved-name-other-case",
+            "empty-pi",
+            "space-before-pi-target",
+            "digit-pi-target",
+            "bad-character-in-pi-target",
+        ],
+    )
+    def test_malformed_markup_after_last_record_raises_with_offset(
+        self, tmp_path, find_splits, markup, offset, what, before_closer
+    ):
+        """No chunk carries what follows the last record, so no parse worker rejects it (#328)."""
+        head = b"<items><item>1</item>\n"
+        if not before_closer:
+            head += b"</items>\n"
+        f = tmp_path / "test.xml"
+        f.write_bytes(head + markup + (b"\n</items>" if before_closer else b"\n"))
+
+        with pytest.raises(ValueError) as info:
+            find_splits(str(f), 64)
+
+        assert str(info.value).startswith(
+            f"{f}: Malformed XML after the last <item> record at byte {len(head) + offset}: {what}"
+        )
+
+    @pytest.mark.parametrize("bad", [b"\0", b"\xff"], ids=["nul", "invalid-utf8"])
+    @pytest.mark.parametrize("padding", range(4))
+    def test_bad_character_past_the_first_slice_is_located(
+        self, tmp_path, monkeypatch, bad, padding
+    ):
+        """Slices that end inside a multi-byte character neither reject it nor shift the offset of what follows."""
+        monkeypatch.setattr(_split, "_CHECK_BYTES", 8)
+        head = b"<items><item/></items><!--" + b"x" * padding
+        good = "é€\U0001f3b5".encode() * 10
+        f = tmp_path / "test.xml"
+        f.write_bytes(head + good + b"-->")
+        assert find_split_points(str(f), 64, "item", "items") == [(7, 14)]
+        f.write_bytes(head + good + bad + b"-->")
+
+        with pytest.raises(ValueError, match=rf"at byte {len(head + good)}: "):
+            find_split_points(str(f), 64, "item", "items")
+
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            b"</items>" + b"\n" * (4 << 20),
+            b"<!--" + b"- " * (2 << 20) + b"--></items>",
+            b"</items><!--" + "é".encode() * (2 << 20) + b"-->",
+            b"</items><?pi " + b"? " * (2 << 20) + b"?>",
+            b"</items><?" + b"p" * (4 << 20) + b"?>",
+            b"</items>" + b"<!-- x -->\n" * 100_000,
+        ],
+        ids=[
+            "whitespace",
+            "hyphens-in-comment",
+            "non-ascii-comment",
+            "question-marks-in-pi",
+            "pi-target",
+            "many-comments",
+        ],
+    )
+    def test_long_valid_tail_is_checked_in_bounded_memory(self, tmp_path, tail):
+        """A streaming parser would hold each whole comment, and a regex that can backtrack a state for every
+        repetition: 4 MiB of whitespace took over 500 MiB."""
+        f = tmp_path / "test.xml"
+        f.write_bytes(b"<items><item/>" + tail)
+        # Tracing may already be on (PYTHONTRACEMALLOC), with earlier allocations counted.
+        was_tracing = tracemalloc.is_tracing()
+        tracemalloc.start()
+        try:
+            before, _ = tracemalloc.get_traced_memory()
+            tracemalloc.reset_peak()
+            assert find_split_points(str(f), 64, "item", "items") == [(7, 14)]
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            if not was_tracing:
+                tracemalloc.stop()
+
+        assert peak - before < 1 << 20
 
     @pytest.mark.parametrize(
         "content, bad",
