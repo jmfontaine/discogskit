@@ -1257,21 +1257,42 @@ class TestStrict:
 
 
 class TestMalformedXmlAfterTheLastRecord:
-    """No parse worker reads what follows the last record, so a run published output from a malformed dump (#328)."""
+    """A run published output from a dump with a malformed comment at its end, which no parse worker reads, and a load
+    with --overwrite dropped the existing tables before it failed on a second document (#328)."""
 
+    @pytest.mark.parametrize(
+        "tail, error",
+        [
+            (
+                "<!-- \0 -->",
+                "Malformed XML after the last <artist> record at byte 52: ",
+            ),
+            (
+                "<artists><artist><id>8</id></artist></artists>",
+                "Unexpected <artist> at byte 56: </artists> at byte 36 must come after the last record",
+            ),
+        ],
+        ids=["nul-in-comment", "second-document"],
+    )
     @pytest.mark.parametrize("strict", [True, False])
     @pytest.mark.parametrize("target", TestStrict._TARGETS)
     def test_fails_before_touching_the_output(
-        self, monkeypatch: pytest.MonkeyPatch, strict: bool, target: str, tmp_path: Path
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        error: str,
+        strict: bool,
+        tail: str,
+        target: str,
+        tmp_path: Path,
     ) -> None:
         _widen_console(monkeypatch)
         good_dir, bad_dir = tmp_path / "good", tmp_path / "bad"
         good_dir.mkdir()
         bad_dir.mkdir()
         good = write_dump(good_dir / _ENTITY_FILE, "artists", ARTISTS_XML)
-        head = b"<artists><artist><id>9</id></artist></artists>\n<!-- "
+        dump = f"<artists><artist><id>9</id></artist></artists>\n{tail}\n"
         bad = bad_dir / _ENTITY_FILE
-        bad.write_bytes(gzip.compress(head + b"\0 -->\n"))
+        bad.write_bytes(gzip.compress(dump.encode()))
         output = tmp_path / ("out.db" if target == "sqlite" else "out")
 
         def output_bytes() -> dict[Path, bytes]:
@@ -1283,10 +1304,7 @@ class TestMalformedXmlAfterTheLastRecord:
             result = runner.invoke(app, [*args, "--strict"] if strict else args)
             message = unstyle(result.output)
             assert result.exit_code == 1, message
-            assert (
-                f"{bad.with_suffix('')}: Malformed XML after the last <artist> record at byte {len(head)}: "
-                in message
-            )
+            assert f"{bad.with_suffix('')}: {error}" in message
 
         run_bad()
         assert not output.exists()

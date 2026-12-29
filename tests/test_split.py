@@ -781,6 +781,36 @@ class TestSplitFinderStrictValidation:
             f"{f}: Malformed XML after the last <item> record at byte {len(head) + offset}: {what}"
         )
 
+    @pytest.mark.parametrize(
+        "between",
+        [
+            b"",
+            b"\n<items>",
+            b"\n<?xml version='1.0'?>\n<items a='b'>\n",
+            b"<!-- </items> --><other/>",
+        ],
+        ids=["no-root", "second-root", "second-document", "comment-and-element"],
+    )
+    @pytest.mark.parametrize(
+        "record", [b"<item>2</item></items>", b"<item/></items>", b"<item>", b"<item/>"]
+    )
+    def test_record_after_container_closing_tag_raises_with_offset(
+        self, tmp_path, find_splits, between, record
+    ):
+        """With another closer at the end, the split accepted these and left the failure to a parse worker, after a
+        load with --overwrite had dropped the existing tables (#328)."""
+        head = b"<items><item>1<items><item/></items></item>"
+        f = tmp_path / "test.xml"
+        f.write_bytes(head + b"</items >" + between + record)
+
+        with pytest.raises(ValueError) as info:
+            find_splits(str(f), 1)
+
+        assert str(info.value) == (
+            f"{f}: Unexpected <item> at byte {len(head) + 9 + len(between)}: "
+            f"</items> at byte {len(head)} must come after the last record"
+        )
+
     @pytest.mark.parametrize("bad", [b"\0", b"\xff"], ids=["nul", "invalid-utf8"])
     @pytest.mark.parametrize("padding", range(4))
     def test_bad_character_past_the_first_slice_is_located(
@@ -841,6 +871,11 @@ class TestSplitFinderStrictValidation:
         [
             (b"<items>\n<item>1</item>\n<item foo>2</item>\n</items>\n", b"<item foo"),
             (b"<items>\n<item>1</item foo>\n</items>\n", b"</item foo"),
+            (
+                b"<items>\n<item>1</item>\n</items foo>\n<items>\n<item/></items>",
+                b"</items foo",
+            ),
+            (b"<items>\n<item>1</item>\n</items<item/></items>", b"</items<"),
             (b"<items>\n<item>1</item>\n<!-- x\n<item>2</item>\n</items>\n", b"<!--"),
             (b"<items>\n<item><![CDATA[1</item>\n</items>\n", b"<![CDATA["),
             (
@@ -857,6 +892,8 @@ class TestSplitFinderStrictValidation:
         ids=[
             "start-tag",
             "end-tag",
+            "container-end-tag",
+            "unclosed-container-end-tag",
             "comment",
             "cdata",
             "doctype",

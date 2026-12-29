@@ -67,9 +67,10 @@ _NOT_NAME_CHAR = re.compile(
 _REMAP_BYTES = 256 * 1024 * 1024
 
 
-def _compile_pattern(tag: bytes) -> re.Pattern[bytes]:
+def _compile_pattern(tag: bytes, container: bytes) -> re.Pattern[bytes]:
     """Compile a pattern matching every ``<tag>``, ``<tag .../>`` and ``</tag>`` occurrence of ``tag``, plus every
-    comment, CDATA section, processing instruction and DOCTYPE declaration, each matched whole or not at all.
+    ``</container>``, comment, CDATA section, processing instruction and DOCTYPE declaration, each matched whole or
+    not at all.
 
     A tag name that only shares ``tag`` as a prefix (``<label`` inside ``<labelfoo>`` or the container
     ``<labels>``) fails every branch below and is silently skipped, the same way a plain non-matching byte is.
@@ -90,6 +91,11 @@ def _compile_pattern(tag: bytes) -> re.Pattern[bytes]:
         + rb"|/"
         + t
         + rb"(?:\s*(?P<close>>)|(?P<bad_close>(?![^\s>])))"
+        + rb"|/"
+        + re.escape(container)
+        + rb"(?:"
+        + _XML_WS
+        + rb"*(?P<container_close>>)|(?P<bad_container_close>(?![-.0-9:A-Z_a-z\x80-\xff])))"
         + rb"|!(?:--(?:[^-]*+(?:-(?!->)[^-]*+)*+-->|(?P<bad_comment>))"
         + rb"|\[CDATA\[(?:[^\]]*(?:\](?!\]>)[^\]]*)*\]\]>|(?P<bad_cdata>))"
         + rb"|DOCTYPE(?:[^\[>]*(?:\[[^\]]*\]\s*)?>|(?P<bad_doctype>)))"
@@ -147,16 +153,18 @@ def _scan_records(
 
     Returns the ranges and the byte offset right after the last record. Raises ``ValueError`` for unsupported
     content before the first record (checked as soon as the scan reaches it, see ``_check_leading_content``), a
-    closing tag with no matching opener, an unclosed element at end of file, malformed or unterminated markup, or
-    no ``<tag>`` elements at all.
+    closing tag with no matching opener, a record after a ``</container>`` outside any record, an unclosed element at
+    end of file, malformed or unterminated markup, or no ``<tag>`` elements at all.
     """
-    pattern = _compile_pattern(tag)
+    pattern = _compile_pattern(tag, container)
     group_index = pattern.groupindex
     open_group = group_index["open"]
     empty_group = group_index["empty"]
     close_group = group_index["close"]
+    container_close_group = group_index["container_close"]
     bad_groups = frozenset(v for k, v in group_index.items() if k.startswith("bad_"))
 
+    container_close = -1
     depth = 0
     range_start = -1
     data_end = -1
@@ -171,6 +179,13 @@ def _scan_records(
                 _check_leading_content(mm, range_start, tag, container)
             elif (g == close_group or g in bad_groups) and start > 0:
                 _check_leading_content(mm, start, tag, container)
+        if container_close >= 0 and (g == open_group or g == empty_group):
+            # Such as two dumps in one file. A range would hold the closing tag, and the worker that rejects it only
+            # runs once a load with --overwrite has dropped the existing tables (issue #328).
+            raise ValueError(
+                f"Unexpected <{tag.decode()}> at byte {start}: </{container.decode()}> at byte {container_close}"
+                " must come after the last record"
+            )
         if g == open_group:
             depth += 1
             continue
@@ -186,6 +201,9 @@ def _scan_records(
                     f"Malformed or unterminated markup at byte {start}: "
                     f"{mm[start : start + 40]!r}"
                 )
+            # Inside a record, a nested element can have the container's name (issue #324).
+            if g == container_close_group and depth == 0:
+                container_close = start
             # A comment, CDATA section, processing instruction or DOCTYPE matched whole: no depth change.
             continue
         if depth == 0:
