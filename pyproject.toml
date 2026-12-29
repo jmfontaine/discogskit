@@ -70,8 +70,8 @@ ini_options.filterwarnings = [
 
 [tool.coverage]
 run.source = [ "discogskit" ]
-# Measures the spawned decompress child. The parse workers, which the pipeline terminates, stay unmeasured: run.sigterm
-# would measure them, but coverage's SIGTERM handler can deadlock a worker terminated mid-chunk and hang the run (#226).
+# Measures the spawned processes that exit by themselves: the decompress child and the parse workers of successful runs.
+# Those a failed run kills stay unmeasured, and run.sigterm can't change that: the pipeline kills them with SIGKILL.
 run.patch = [ "subprocess" ]
 
 [tool.deadcode]
