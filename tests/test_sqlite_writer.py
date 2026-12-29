@@ -587,6 +587,57 @@ class TestSQLiteWriter:
         finally:
             conn.close()
 
+    @pytest.mark.parametrize(
+        "columns",
+        [
+            {
+                "artist_aliases": "REFERENCES artists(id)",
+                "artists": "REFERENCES artist_aliases(id)",
+            },
+            # NOT NULL, so running SET NULL would fail.
+            {
+                "artist_aliases": None,
+                "artists": "NOT NULL REFERENCES Artist_Aliases(id)",
+            },
+            {"artists": "REFERENCES artists(id)"},
+        ],
+        ids=["cycle", "root-to-child", "self"],
+    )
+    @pytest.mark.parametrize("action", _ON_DELETE_ACTIONS)
+    def test_overwrite_with_fk_allows_added_internal_references(
+        self,
+        tmp_path: Path,
+        entity: EntityDef,
+        ipc_dict: dict[str, pa.Buffer],
+        action: str,
+        columns: dict[str, str | None],
+    ) -> None:
+        """A reference a user added from the root to a child table, in a cycle or from a table to itself doesn't stop
+        the replacement, and the new tables' own foreign keys are still enforced as rows are written (#321)."""
+        db_path = str(tmp_path / "test.db")
+        for table, column in columns.items():
+            constraint = f"{column} ON DELETE {action}" if column else ""
+            self._execute(
+                db_path,
+                f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, ref INTEGER {constraint})",
+                f"INSERT INTO {table} VALUES (1, 1), (2, 1)",
+            )
+        expected = str(tmp_path / "expected.db")
+        self._load(expected, entity, ipc_dict, fk=True)
+
+        writer = SQLiteWriter(db_path, fk=True, overwrite=True)
+        try:
+            writer.setup(entity)
+            tables = ipc_to_record_batches(ipc_dict)
+            orphans = {"artist_aliases": tables["artist_aliases"]}
+            with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
+                writer.write_chunk(orphans)
+        finally:
+            writer.close()
+
+        self._load(db_path, entity, ipc_dict, fk=True, overwrite=True)
+        assert self._dump(db_path) == self._dump(expected)
+
     def test_overwrite_with_fk_allows_internal_references(
         self, tmp_path: Path, entity: EntityDef, ipc_dict: dict[str, pa.Buffer]
     ) -> None:
@@ -699,6 +750,28 @@ class TestSQLiteWriter:
                 with pytest.raises(sqlite3.IntegrityError) as excinfo:
                     method(entity)
                 assert str(excinfo.value) == message
+        finally:
+            writer.close()
+        assert self._dump(db_path) == before
+
+    def test_overwrite_with_fk_rolls_back_a_failing_drop(
+        self, tmp_path: Path, entity: EntityDef
+    ) -> None:
+        """A drop SQLite refuses, here because SET NULL breaks a NOT NULL, leaves every table as it was."""
+        db_path = str(tmp_path / "test.db")
+        self._execute(
+            db_path,
+            "CREATE TABLE artist_aliases (id INTEGER PRIMARY KEY)",
+            "INSERT INTO artist_aliases VALUES (1)",
+            "CREATE TABLE artists (id INTEGER PRIMARY KEY, "
+            "ref INTEGER NOT NULL REFERENCES artists(id) ON DELETE SET NULL)",
+            "INSERT INTO artists VALUES (1, 1), (2, 1)",
+        )
+        before = self._dump(db_path)
+        writer = SQLiteWriter(db_path, fk=True, overwrite=True)
+        try:
+            with pytest.raises(sqlite3.IntegrityError, match="NOT NULL"):
+                writer.setup(entity)
         finally:
             writer.close()
         assert self._dump(db_path) == before

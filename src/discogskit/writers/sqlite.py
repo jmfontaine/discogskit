@@ -120,6 +120,28 @@ def _fold(name: str) -> str:
     return name.translate(_ASCII_LOWER)
 
 
+def _drop_order(conn: sqlite3.Connection, tables: list[str]) -> list[str]:
+    """``tables`` from last to first, but each before those it references, whatever foreign keys a user gave them.
+    Dropping a table no other references can't run an ``ON DELETE`` action on another table. Tables in a cycle have no
+    such order: once only referenced tables remain, the last of them goes first, and an action that breaks another
+    constraint, e.g. ``SET NULL`` on a ``NOT NULL`` column, then fails the drop."""
+    remaining = {_fold(t): t for t in reversed(tables)}
+    references = {
+        key: {
+            _fold(row[2])
+            for row in conn.execute(f"PRAGMA foreign_key_list({_quote(t)})")
+        }
+        - {key}
+        for key, t in remaining.items()
+    }
+    order = []
+    while remaining:
+        referenced = set().union(*(references[key] for key in remaining))
+        key = next((k for k in remaining if k not in referenced), next(iter(remaining)))
+        order.append(remaining.pop(key))
+    return order
+
+
 def _references_into(conn: sqlite3.Connection, tables: list[str]) -> list[str]:
     """``"<table> references <target>"`` for each foreign key from a table outside ``tables`` into an existing one of
     them. A foreign key can also name a table that doesn't exist (yet): there's nothing to drop then."""
@@ -308,7 +330,11 @@ class SQLiteWriter:
         try:
             self.check(entity)
             if self._overwrite:
-                for t in reversed(entity.table_order):
+                if self._fk:
+                    # check() found no reference from outside these tables, but in a cycle of theirs, a drop leaves
+                    # references that a later one removes: check at the commit, which also ends the deferral.
+                    cur.execute("PRAGMA defer_foreign_keys=ON")
+                for t in _drop_order(conn, entity.table_order):
                     cur.execute(f"DROP TABLE IF EXISTS {_quote(t)}")
             for t in entity.table_order:
                 ddl = generate_ddl(
