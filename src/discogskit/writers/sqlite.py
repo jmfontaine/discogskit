@@ -120,28 +120,6 @@ def _fold(name: str) -> str:
     return name.translate(_ASCII_LOWER)
 
 
-def _drop_order(conn: sqlite3.Connection, tables: list[str]) -> list[str]:
-    """``tables`` from last to first, but each before those it references, whatever foreign keys a user gave them.
-    Dropping a table no other references can't run an ``ON DELETE`` action on another table. Tables in a cycle have no
-    such order: once only referenced tables remain, the last of them goes first, and an action that breaks another
-    constraint, e.g. ``SET NULL`` on a ``NOT NULL`` column, then fails the drop."""
-    remaining = {_fold(t): t for t in reversed(tables)}
-    references = {
-        key: {
-            _fold(row[2])
-            for row in conn.execute(f"PRAGMA foreign_key_list({_quote(t)})")
-        }
-        - {key}
-        for key, t in remaining.items()
-    }
-    order = []
-    while remaining:
-        referenced = set().union(*(references[key] for key in remaining))
-        key = next((k for k in remaining if k not in referenced), next(iter(remaining)))
-        order.append(remaining.pop(key))
-    return order
-
-
 def _references_into(conn: sqlite3.Connection, tables: list[str]) -> list[str]:
     """``"<table> references <target>"`` for each foreign key from a table outside ``tables`` into an existing one of
     them. A foreign key can also name a table that doesn't exist (yet): there's nothing to drop then."""
@@ -255,6 +233,16 @@ class SQLiteWriter:
                 ) from exc
         return self._conn
 
+    def _enforce_foreign_keys(self) -> None:
+        """Turn foreign key enforcement on, or raise ``sqlite3.OperationalError``: SQLite ignores the PRAGMA, without
+        an error, inside a transaction or when built without foreign key support."""
+        conn = self._connection()
+        conn.execute("PRAGMA foreign_keys=ON")
+        if conn.execute("PRAGMA foreign_keys").fetchone() != (1,):
+            raise sqlite3.OperationalError(
+                f"Couldn't turn on foreign key enforcement, which --fk needs, for {self._path}."
+            )
+
     def _probe(self) -> None:
         """Fail now, not after decompressing, if the database's directory can't hold a new file."""
         try:
@@ -299,10 +287,17 @@ class SQLiteWriter:
 
     def setup(self, entity: EntityDef) -> None:
         """Apply PRAGMAs, drop (with overwrite) and create tables."""
+        # Left by an earlier entity. write_chunk() can't write without them, so if enforcement can't be turned back on
+        # below, no row is written without it.
+        self._insert_sql.clear()
+        self._list_columns.clear()
         # Checked again here, before changing the file: tables and references can appear after the caller's own check().
         self.check(entity)
         conn = self._connection()
         cur = conn.cursor()
+        if self._fk:
+            # Before dropping anything: SQLite may not be able to enforce them.
+            self._enforce_foreign_keys()
 
         # Performance PRAGMAs, outside the transaction: journal_mode can't change inside one.
         try:
@@ -311,9 +306,6 @@ class SQLiteWriter:
             cur.execute("PRAGMA synchronous=OFF")
             cur.execute("PRAGMA cache_size=-64000")
             cur.execute("PRAGMA temp_store=MEMORY")
-
-            # Set either way: SQLite can be built with enforcement on by default (SQLITE_DEFAULT_FOREIGN_KEYS).
-            cur.execute(f"PRAGMA foreign_keys={'ON' if self._fk else 'OFF'}")
         except sqlite3.OperationalError as exc:
             # E.g. a read-only file or directory: WAL mode writes the file and creates files beside it.
             raise sqlite3.OperationalError(
@@ -326,15 +318,15 @@ class SQLiteWriter:
         t_ddl = time.perf_counter()
         root = entity.table_order[0]
         fk_col = entity.fk_column
-        cur.execute("BEGIN IMMEDIATE")
         try:
+            # Off until the tables are replaced, even with --fk: when enforced, a drop runs ON DELETE actions, and some
+            # tables a user made reference each other can't be dropped in any order. Without --fk, it stays off; SQLite
+            # can be built with it on by default (SQLITE_DEFAULT_FOREIGN_KEYS).
+            cur.execute("PRAGMA foreign_keys=OFF")
+            cur.execute("BEGIN IMMEDIATE")
             self.check(entity)
             if self._overwrite:
-                if self._fk:
-                    # check() found no reference from outside these tables, but in a cycle of theirs, a drop leaves
-                    # references that a later one removes: check at the commit, which also ends the deferral.
-                    cur.execute("PRAGMA defer_foreign_keys=ON")
-                for t in _drop_order(conn, entity.table_order):
+                for t in reversed(entity.table_order):
                     cur.execute(f"DROP TABLE IF EXISTS {_quote(t)}")
             for t in entity.table_order:
                 ddl = generate_ddl(
@@ -349,6 +341,9 @@ class SQLiteWriter:
         except BaseException:
             conn.rollback()
             raise
+        finally:
+            if self._fk:
+                self._enforce_foreign_keys()
 
         n_tables = len(entity.table_order)
         status("Create", f"{n_tables} tables", f"[{time.perf_counter() - t_ddl:.2f}s]")

@@ -414,17 +414,18 @@ After any failure, re-run the whole load with `--overwrite`.
 
 In SQLite, `--overwrite` likewise drops and recreates the tables in one transaction: if that fails, every table stays as
 it was. With `--fk`, if a table of your own has a foreign key to one of the tables to replace, the load stops before
-dropping anything and names both tables, even if yours is empty: dropping a table with foreign keys enforced runs the
-`ON DELETE` action of the tables that reference it, so `ON DELETE CASCADE` would delete your rows. Remove the reference,
-or load without `--fk`: your table then doesn't stop the load, and its rows stay as they are, even those whose record is
-no longer in the dump. Without `--overwrite`, an existing table stops the load, including one another connection creates
-just before the load creates its own. During the load, the file is in WAL journal mode with `synchronous=OFF`, for
-speed, so an OS crash or power loss mid-load can corrupt it. When the load finishes, discogskit sets `synchronous=FULL`,
-checkpoints the WAL into the database file, and switches the file back to the journal mode it had before
-(rollback-journal `delete` for a new file); a failed load tries the same before it exits. The finished database is then
-durable. A new file, or one that wasn't in WAL mode before, then opens without `-wal`/`-shm` files, even from a
-read-only directory; a file that was already in WAL mode stays in WAL mode, with WAL's usual side files. List columns
-(e.g. `namevariations`, `genres`) are stored as compact JSON text with non-ASCII characters as-is, e.g.
+dropping anything and names both tables, even if yours is empty: replacing the table could leave your rows referencing
+records that are no longer in the dump. Remove the reference, or load without `--fk`: your table then doesn't stop the
+load, and its rows stay as they are, even those whose record is no longer in the dump. Foreign keys between the tables
+to replace don't stop the load: discogskit turns enforcement off on its own connection while it replaces them and, with
+`--fk`, back on before it writes any row. Without `--overwrite`, an existing table stops the load, including one another
+connection creates just before the load creates its own. During the load, the file is in WAL journal mode with
+`synchronous=OFF`, for speed, so an OS crash or power loss mid-load can corrupt it. When the load finishes, discogskit
+sets `synchronous=FULL`, checkpoints the WAL into the database file, and switches the file back to the journal mode it
+had before (rollback-journal `delete` for a new file); a failed load tries the same before it exits. The finished
+database is then durable. A new file, or one that wasn't in WAL mode before, then opens without `-wal`/`-shm` files,
+even from a read-only directory; a file that was already in WAL mode stays in WAL mode, with WAL's usual side files.
+List columns (e.g. `namevariations`, `genres`) are stored as compact JSON text with non-ASCII characters as-is, e.g.
 `["Björk","ビョーク"]`, so `LIKE` matches them; `json_each()` reads them as arrays.
 
 At the end of a SQLite load, SQLite builds the indexes by sorting in temporary files rather than in memory, so Ctrl+C

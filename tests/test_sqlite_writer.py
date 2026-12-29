@@ -576,6 +576,13 @@ class TestSQLiteWriter:
             conn.close()
 
     @staticmethod
+    def _enforces_foreign_keys(writer: SQLiteWriter) -> bool:
+        """Whether the writer's connection is outside a transaction and enforces foreign keys."""
+        conn = writer._connection()
+        enforced = conn.execute("PRAGMA foreign_keys").fetchone() == (1,)
+        return enforced and not conn.in_transaction
+
+    @staticmethod
     def _execute(db_path: str, *statements: str) -> None:
         conn = sqlite3.connect(db_path)
         try:
@@ -588,20 +595,24 @@ class TestSQLiteWriter:
             conn.close()
 
     @pytest.mark.parametrize(
-        "columns",
+        "references, rows",
         [
-            {
-                "artist_aliases": "REFERENCES artists(id)",
-                "artists": "REFERENCES artist_aliases(id)",
-            },
-            # NOT NULL, so running SET NULL would fail.
-            {
-                "artist_aliases": None,
-                "artists": "NOT NULL REFERENCES Artist_Aliases(id)",
-            },
-            {"artists": "REFERENCES artists(id)"},
+            # With CASCADE and foreign keys enforced, no order drops these three, even empty: the second drop cascades
+            # to the third table, which references the first, already gone.
+            (
+                {
+                    "artist_aliases": ["artist_members", "artists"],
+                    "artist_members": ["artist_aliases", "artists"],
+                    "artists": ["artist_aliases", "artist_members"],
+                },
+                [],
+            ),
+            ({"artist_aliases": ["artists"], "artists": ["artist_aliases"]}, [(1, 1)]),
+            ({"artist_aliases": ["artists"], "artists": ["artists"]}, [(1, 999)]),
+            ({"artist_aliases": [], "artists": ["Artist_Aliases"]}, [(1, 1)]),
+            ({"artists": ["artists"]}, [(1, 1), (2, 1)]),
         ],
-        ids=["cycle", "root-to-child", "self"],
+        ids=["empty-cycle", "cycle", "orphans", "root-to-child", "self"],
     )
     @pytest.mark.parametrize("action", _ON_DELETE_ACTIONS)
     def test_overwrite_with_fk_allows_added_internal_references(
@@ -610,17 +621,25 @@ class TestSQLiteWriter:
         entity: EntityDef,
         ipc_dict: dict[str, pa.Buffer],
         action: str,
-        columns: dict[str, str | None],
+        references: dict[str, list[str]],
+        rows: list[tuple[int, int]],
     ) -> None:
-        """A reference a user added from the root to a child table, in a cycle or from a table to itself doesn't stop
-        the replacement, and the new tables' own foreign keys are still enforced as rows are written (#321)."""
+        """References a user added between the entity's tables don't stop the replacement, whatever their shape, even
+        on NOT NULL columns or broken already, and foreign keys are enforced again as rows are written (#321)."""
         db_path = str(tmp_path / "test.db")
-        for table, column in columns.items():
-            constraint = f"{column} ON DELETE {action}" if column else ""
+        for table, targets in references.items():
+            columns = ["id INTEGER PRIMARY KEY"]
+            columns += [
+                f"{target}_id INTEGER NOT NULL REFERENCES {target}(id) ON DELETE {action}"
+                for target in targets
+            ]
             self._execute(
                 db_path,
-                f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, ref INTEGER {constraint})",
-                f"INSERT INTO {table} VALUES (1, 1), (2, 1)",
+                f"CREATE TABLE {table} ({', '.join(columns)})",
+                *(
+                    f"INSERT INTO {table} VALUES ({', '.join(map(str, [id_, *[ref] * len(targets)]))})"
+                    for id_, ref in rows
+                ),
             )
         expected = str(tmp_path / "expected.db")
         self._load(expected, entity, ipc_dict, fk=True)
@@ -628,6 +647,7 @@ class TestSQLiteWriter:
         writer = SQLiteWriter(db_path, fk=True, overwrite=True)
         try:
             writer.setup(entity)
+            assert self._enforces_foreign_keys(writer)
             tables = ipc_to_record_batches(ipc_dict)
             orphans = {"artist_aliases": tables["artist_aliases"]}
             with pytest.raises(sqlite3.IntegrityError, match="FOREIGN KEY"):
@@ -671,6 +691,28 @@ class TestSQLiteWriter:
         assert conn.execute("SELECT * FROM my_notes").fetchall() == [(1,)]
         assert conn.execute("SELECT count(*) FROM artists").fetchone() == (2,)
         conn.close()
+
+    def test_overwrite_with_fk_enforces_again_when_the_database_is_locked(
+        self, tmp_path: Path, entity: EntityDef, ipc_dict: dict[str, pa.Buffer]
+    ) -> None:
+        """Another connection's write lock stops setup() at BEGIN IMMEDIATE, with enforcement already off (#321)."""
+        db_path = str(tmp_path / "test.db")
+        self._load(db_path, entity, ipc_dict, fk=True)
+        before = self._dump(db_path)
+        other = sqlite3.connect(db_path)
+        writer = SQLiteWriter(db_path, fk=True, overwrite=True)
+        try:
+            # Already in WAL mode, so that setup() gets as far as its transaction.
+            other.execute("PRAGMA journal_mode=WAL")
+            other.execute("BEGIN IMMEDIATE")
+            writer._connection().execute("PRAGMA busy_timeout=0")
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                writer.setup(entity)
+            assert self._enforces_foreign_keys(writer)
+        finally:
+            other.close()
+            writer.close()
+        assert self._dump(db_path) == before
 
     def test_overwrite_with_fk_folds_only_ascii_case(self, tmp_path: Path) -> None:
         """To SQLite, a table named ``release_tracks`` with a Kelvin sign for its k isn't ``release_tracks``, though
@@ -727,7 +769,7 @@ class TestSQLiteWriter:
         rows: bool,
     ) -> None:
         """With --fk, a user table referencing artists stops the replacement, whatever its ON DELETE action and even
-        without rows: dropping artists would run the action, e.g. delete the user's rows (#321)."""
+        without rows (#321)."""
         db_path = str(tmp_path / "test.db")
         self._load(db_path, entity, ipc_dict, fk=True)
         self._execute(
@@ -757,21 +799,20 @@ class TestSQLiteWriter:
     def test_overwrite_with_fk_rolls_back_a_failing_drop(
         self, tmp_path: Path, entity: EntityDef
     ) -> None:
-        """A drop SQLite refuses, here because SET NULL breaks a NOT NULL, leaves every table as it was."""
+        """A drop SQLite refuses, here because artists is a view, leaves every table as it was and enforcement on."""
         db_path = str(tmp_path / "test.db")
         self._execute(
             db_path,
             "CREATE TABLE artist_aliases (id INTEGER PRIMARY KEY)",
             "INSERT INTO artist_aliases VALUES (1)",
-            "CREATE TABLE artists (id INTEGER PRIMARY KEY, "
-            "ref INTEGER NOT NULL REFERENCES artists(id) ON DELETE SET NULL)",
-            "INSERT INTO artists VALUES (1, 1), (2, 1)",
+            "CREATE VIEW artists AS SELECT id FROM artist_aliases",
         )
         before = self._dump(db_path)
         writer = SQLiteWriter(db_path, fk=True, overwrite=True)
         try:
-            with pytest.raises(sqlite3.IntegrityError, match="NOT NULL"):
+            with pytest.raises(sqlite3.OperationalError, match="DROP VIEW"):
                 writer.setup(entity)
+            assert self._enforces_foreign_keys(writer)
         finally:
             writer.close()
         assert self._dump(db_path) == before
@@ -841,6 +882,7 @@ class TestSQLiteWriter:
                 sqlite3.IntegrityError, match="my_notes references artists"
             ):
                 writer.setup(entity)
+            assert self._enforces_foreign_keys(writer)
         finally:
             writer.close()
         assert [self._dump(db_path)] == dumps
@@ -867,6 +909,51 @@ class TestSQLiteWriter:
             "SELECT value FROM artists, json_each(namevariations)"
         ).fetchall() == [("Björk",), ("ビョーク",)]
         conn.close()
+
+    @pytest.mark.parametrize("honored", [0, 1], ids=["unsupported", "not-restored"])
+    def test_setup_with_fk_fails_when_enforcement_stays_off(
+        self,
+        tmp_path: Path,
+        entity: EntityDef,
+        ipc_dict: dict[str, pa.Buffer],
+        honored: int,
+    ) -> None:
+        """SQLite can ignore the PRAGMA without an error. setup() then fails, before dropping anything if SQLite never
+        honored it, and the writer, even one that wrote before, can't write rows unenforced (#321)."""
+        db_path = str(tmp_path / "test.db")
+        requests = 0
+
+        def ignore_enforcement(
+            action: int, name: str | None, value: str | None, *_: str | None
+        ) -> int:
+            nonlocal requests
+            if action != sqlite3.SQLITE_PRAGMA or (name, value) != (
+                "foreign_keys",
+                "ON",
+            ):
+                return sqlite3.SQLITE_OK
+            requests += 1
+            return sqlite3.SQLITE_OK if requests <= honored else sqlite3.SQLITE_IGNORE
+
+        writer = SQLiteWriter(db_path, fk=True, overwrite=True)
+        try:
+            writer.setup(entity)
+            writer.write_chunk(ipc_to_record_batches(ipc_dict))
+            before = self._dump(db_path)
+            conn = writer._connection()
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.set_authorizer(ignore_enforcement)
+            with pytest.raises(
+                sqlite3.OperationalError, match="turn on foreign key enforcement"
+            ):
+                writer.setup(entity)
+            after = self._dump(db_path)
+            assert (after == before) == (honored == 0)
+            with pytest.raises(KeyError):
+                writer.write_chunk(ipc_to_record_batches(ipc_dict))
+            assert self._dump(db_path) == after
+        finally:
+            writer.close()
 
 
 # Enough rows for an index on them to take a few seconds to build here, about half of it sorting when SQLite sorts in
