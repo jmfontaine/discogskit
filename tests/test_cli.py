@@ -24,9 +24,9 @@ import pyarrow.parquet as pq
 import pytest
 from typer.testing import CliRunner, Result
 
-from discogskit import pipeline
+from discogskit import cli, pipeline
 from discogskit.cli import app
-from discogskit.decompress import DecompressError
+from discogskit.decompress import DecompressError, XmlLease
 from discogskit.entities import ENTITIES
 from discogskit.entities._def import ChunkArgs, EntityDef
 from discogskit.entities._worker import extract_chunk_to_ipc
@@ -918,6 +918,63 @@ class TestInterruptedPublication:
         assert f"after {copied} of {len(names)} files" in output
         assert f"incomplete copy at {entity_dir / names[copied]}. " in output
         assert f"The completed files not moved yet are in {staging}." in output
+
+    @uses_hard_links
+    @pytest.mark.parametrize("failure", ["move", "copy"])
+    @pytest.mark.parametrize("during", ["unwinding", "printing", "closing"])
+    def test_ctrl_c_while_a_run_ends_keeps_the_message(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, during: str, failure: str
+    ) -> None:
+        """Ctrl+C after a failed move, or a second one after a stopped copy, hides neither the directory with the
+        finished files nor the incomplete copy."""
+        if failure == "move":
+            fail_after_first_move(monkeypatch)
+        else:
+            refuse_hard_links(monkeypatch)
+
+            def interrupted_copy(
+                source: BinaryIO, target: BinaryIO, length: int
+            ) -> None:
+                target.write(source.read(10))
+                signal.raise_signal(signal.SIGINT)
+
+            monkeypatch.setattr(shutil, "copyfileobj", interrupted_copy)
+        ended: list[str] = []
+        interrupts: list[str] = []
+
+        def interrupted_call(function: Callable[..., object]) -> Callable[..., object]:
+            def call(*args: object, **kwargs: object) -> object:
+                staged = list((tmp_path / "out").glob("artists.partial-*/artist_*"))
+                if staged and (tmp_path / "out" / "artists").exists():
+                    interrupts.append(during)
+                    signal.raise_signal(signal.SIGINT)
+                result = function(*args, **kwargs)
+                ended.append(during)
+                return result
+
+            return call
+
+        owner, name = {
+            "closing": (ParquetWriter, "close"),
+            "printing": (cli, "print_text" if failure == "copy" else "error"),
+            "unwinding": (XmlLease, "release"),
+        }[during]
+        monkeypatch.setattr(owner, name, interrupted_call(getattr(owner, name)))
+        _widen_console(monkeypatch)
+        handler = signal.getsignal(signal.SIGINT)
+        result = self._convert(tmp_path, ARTISTS_XML, "-f", "parquet")
+
+        output = unstyle(result.output)
+        assert interrupts
+        assert ended
+        assert result.exit_code == 130, output
+        assert signal.getsignal(signal.SIGINT) is handler
+        entity_dir = tmp_path / "out" / "artists"
+        (staging,) = [p for p in (tmp_path / "out").iterdir() if p != entity_dir]
+        assert f"The completed files not moved yet are in {staging}." in output
+        if failure == "copy":
+            copy = entity_dir / "artists.parquet"
+            assert f"There may be an incomplete copy at {copy}." in output
 
     def test_ctrl_c_while_removing_other_codecs_removes_them_all(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

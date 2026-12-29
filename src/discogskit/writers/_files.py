@@ -40,6 +40,7 @@ class _FileWriter(ABC):
         # The extension of the files this writer writes.
         self._ext = ext
         self._overwrite = overwrite
+        self._settled = False
         self._staged: StagedFiles | None = None
 
     def cancel(self) -> None:
@@ -73,6 +74,7 @@ class _FileWriter(ABC):
         self._close_handles(ignore_errors=True)
         if self._staged is not None:
             self._staged.discard()
+            self._settled = self._staged.settled
             self._staged = None
 
     def finalize(self, entity: EntityDef) -> None:
@@ -85,6 +87,11 @@ class _FileWriter(ABC):
         self._staged = None
         total_mib = total_bytes / 2**20
         status("Output", f"{n_files} files, {total_mib:,.1f} MiB total")
+
+    @property
+    def settled(self) -> bool:
+        """Whether ``finalize()`` failed or was interrupted while it published the files, also after ``close()``."""
+        return self._settled or (self._staged is not None and self._staged.settled)
 
     @staticmethod
     def _close(handle: _Closeable, *, ignore_errors: bool) -> None:

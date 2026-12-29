@@ -151,9 +151,10 @@ drop, then fails the run: use it to check a new dump after Discogs changes the f
 Errors print `Error: <message>`, or the error's type such as `Error: MemoryError` when it has no message, and exit 1;
 Ctrl+C exits 130. `Interrupted. All <n> files are in <dir>, and the output there is complete` needs no recovery;
 `Interrupted. Moving the output into <dir> stopped after ...` names the `.partial-*` directory with the files not moved
-yet: move them by hand, or run again with `--overwrite`. `Interrupted — cleaning up` usually means no move was cut
-short, but Ctrl+C right as a run stops can hide one of the messages above: if there is a `.partial-*` directory, run
-again with `--overwrite` before deleting it.
+yet: move them by hand, or run again with `--overwrite`. `Interrupted — cleaning up` means no move was cut short.
+Another Ctrl+C while the run is ending doesn't hide the directory's name. If a run failed or was interrupted and no
+message names a directory, e.g. because the output was lost, look for a `.partial-*` directory in the output directory:
+it can hold the only complete files, so run again with `--overwrite` before deleting it.
 
 | Message | Cause and fix |
 |---|---|

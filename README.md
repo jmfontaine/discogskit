@@ -222,10 +222,11 @@ it, and the finished files are kept as described below.
 Ctrl+C before the first file is in place leaves any previous output unchanged. Once files are being moved, the run
 finishes moving them, which is nearly instant, then stops and says that the output is complete. Only a copy stops at
 once. The message then names the directory with the finished files not in place yet, as when a move fails. Either way,
-the exit code is 130. Ctrl+C right as a run stops by itself or from an earlier Ctrl+C can hide the message that names
-the directory: if you see only `Interrupted — cleaning up`, look for an `<entity>.partial-*` directory in the output
-directory. If there is one, it can hold the only complete files: run the conversion again with `--overwrite` before you
-delete it.
+the exit code is 130. Another Ctrl+C while the run is ending doesn't hide that message.
+
+If a run failed or was interrupted and you have no message that names a directory, e.g. because the output was lost,
+look for an `<entity>.partial-*` directory in the output directory. It can hold the only complete files: run the
+conversion again with `--overwrite` before you delete it.
 
 Don't run two conversions of the same entity into the same output directory at once: their files can end up mixed. A
 process killed mid-run can leave an `<entity>.partial-*` directory behind; it's safe to delete once you have complete
@@ -646,7 +647,10 @@ a `PipelineConfig` with a `chunk_mb` or `parse_workers` below 1 or a negative `w
 dump or touches the output.
 Other failures raise other exceptions, e.g. `ValueError` for a value discogskit can't store. Ctrl+C raises
 `KeyboardInterrupt`; if it came while a file writer moved its files into place, the exception's message says that the
-output is complete, or names the directory that holds the files not moved yet.
+output is complete, or names the directory that holds the files not moved yet. Another Ctrl+C before `run()` has ended
+can replace such an exception, or the error for a failed move, with a `KeyboardInterrupt` without a message; the
+replaced one is normally in its chain of `__context__` attributes. If you find neither message, look for an
+`<entity>.partial-*` directory in the output directory.
 
 ```python
 from pathlib import Path

@@ -63,11 +63,11 @@ class _HeldSigint:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        message = self.outcome if exc is None else str(exc)
+        message = (str(exc) if exc else "") or self.outcome
         try:
             if self._previous is not None:
                 signal.signal(signal.SIGINT, self._previous)
-            self._deliver()
+            self.deliver()
         except KeyboardInterrupt:
             # Also one landing as soon as the handler is back: it mustn't replace an error that names the files kept.
             raise KeyboardInterrupt(message) from exc
@@ -75,7 +75,7 @@ class _HeldSigint:
     def __init__(self) -> None:
         # The file being copied into place, or whose copy was stopped.
         self.copy_target: Path | None = None
-        # Whether a KeyboardInterrupt was raised in the block, which _deliver() then raises again.
+        # Whether a KeyboardInterrupt was raised in the block, which deliver() then raises again.
         self.interrupted = False
         self.outcome = ""
         self._pending = False
@@ -93,15 +93,8 @@ class _HeldSigint:
             self.hold()
         self.copy_target = None
 
-    def hold(self) -> None:
-        self._released = False
-
-    def release(self) -> None:
-        """Let Ctrl+C through until ``hold()``, starting with one held back so far."""
-        self._released = True
-        self._deliver()
-
-    def _deliver(self) -> None:
+    def deliver(self) -> None:
+        """Hand over a Ctrl+C held back so far, if any, or raise again the ``KeyboardInterrupt`` the block caught."""
         if self.interrupted:
             raise KeyboardInterrupt
         if self._pending and self._previous is not None:
@@ -116,10 +109,18 @@ class _HeldSigint:
                 raise
             self._released = released
 
+    def hold(self) -> None:
+        self._released = False
+
+    def release(self) -> None:
+        """Let Ctrl+C through until ``hold()``, starting with one held back so far."""
+        self._released = True
+        self.deliver()
+
     def _on_sigint(self, signum: int, frame: object) -> None:
         self._pending = True
         if self._released:
-            self._deliver()
+            self.deliver()
 
 
 # The commit() in progress, which lets Ctrl+C stop _copy_new().
@@ -144,6 +145,8 @@ class StagedFiles:
         # Absolute, so cleanup acts on these directories even if the working directory changes during the run.
         output_dir = output_dir.absolute()
         self.final_dir = output_dir / entity_name
+        # Whether commit() raised. Its error says what is on disk, so a later Ctrl+C mustn't replace it.
+        self.settled = False
         # The directories this run created, deepest first: discard() removes the ones still empty.
         self._created_dirs: list[Path] = []
         try:
@@ -190,9 +193,14 @@ class StagedFiles:
             try:
                 total_bytes = self._move_all(held)
                 self._delete(obsolete)
+                held.outcome = f"All {len(self.filenames)} files are in {self.final_dir}, and the output there is complete."
+                held.deliver()
+            except BaseException:
+                # Before the block ends, while Ctrl+C is still held back.
+                self.settled = True
+                raise
             finally:
                 _held_sigint.reset(token)
-            held.outcome = f"All {len(self.filenames)} files are in {self.final_dir}, and the output there is complete."
         return total_bytes
 
     def discard(self) -> None:
