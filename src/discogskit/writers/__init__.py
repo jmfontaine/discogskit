@@ -56,7 +56,10 @@ class Writer(Protocol):
         ...
 
     def finalize(self, entity: EntityDef) -> None:
-        """Post-load work (build indexes for DB, close files, etc.)."""
+        """Post-load work (build indexes for DB, close files, etc.).
+
+        File writers raise ``OutputExistsError`` if overwrite is off and a file appeared where one of theirs goes.
+        """
         ...
 
     def close(self) -> None:

@@ -126,16 +126,16 @@ def require_or_skip(reason: str, env: str = "DISCOGSKIT_REQUIRE_DOCKER") -> NoRe
 
 def fail_after_first_move(monkeypatch: pytest.MonkeyPatch) -> None:
     """Make the staging commit move its first file, then fail, as a move across filesystems would."""
-    replace = os.replace
+    move = _staging._move
     moved: list[object] = []
 
-    def failing_replace(src, dst):
+    def failing_move(source: Path, target: Path, *, overwrite: bool) -> None:
         if moved:
-            raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), str(dst))
-        replace(src, dst)
-        moved.append(dst)
+            raise OSError(errno.EXDEV, os.strerror(errno.EXDEV), str(target))
+        move(source, target, overwrite=overwrite)
+        moved.append(target)
 
-    monkeypatch.setattr(_staging.os, "replace", failing_replace)
+    monkeypatch.setattr(_staging, "_move", failing_move)
 
 
 # ------------------------------------------------------------------------------------------------------------------------

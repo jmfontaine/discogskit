@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 from contextlib import ExitStack, contextmanager
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 from urllib.parse import urlsplit
 
@@ -24,6 +25,9 @@ from tests.conftest import (
     parse_file,
     write_dump,
 )
+
+if TYPE_CHECKING:
+    from discogskit.entities import EntityDef
 
 
 def _load(dsn, entity, ipc_dict, **options):
@@ -420,6 +424,216 @@ class TestOverwriteSafety:
 
         with pytest.raises(OutputExistsError, match="--overwrite"):
             _load(dsn, entity, ipc_dict, overwrite=False)
+
+    @staticmethod
+    def _assert_only_survivor(dsn: str, target: str, table: str) -> None:
+        """``table``, holding only the row 42, is the only table in the schema ``target``."""
+        import psycopg
+        from psycopg import sql
+
+        with psycopg.connect(dsn) as conn:
+            tables = conn.execute(
+                "SELECT tablename FROM pg_tables WHERE schemaname = %s", (target,)
+            ).fetchall()
+            rows = conn.execute(
+                sql.SQL("SELECT * FROM {}").format(sql.Identifier(target, table))
+            ).fetchall()
+        assert tables == [(table,)]
+        assert rows == [(42,)]
+
+    def test_competing_creation_cannot_replace_the_tables(
+        self,
+        entity: EntityDef,
+        monkeypatch: pytest.MonkeyPatch,
+        schemas: tuple[str, str, str],
+    ) -> None:
+        """Once setup() has created a table, another session can't create it, before or after the commit (#320)."""
+        import psycopg
+        from psycopg import sql
+
+        from discogskit.writers import postgresql
+
+        target, _, dsn = schemas
+        generate_ddl = postgresql.generate_ddl
+        root, second = entity.table_order[:2]
+        name = sql.Identifier(target, root)
+        create = sql.SQL("CREATE TABLE {} (x integer)").format(name)
+        blocked = []
+        with psycopg.connect(dsn, autocommit=True) as competitor:
+            competitor.execute("SET lock_timeout = '100ms'")
+
+            def compete_then_generate(
+                table_name: str, *args: Any, **kwargs: Any
+            ) -> sql.Composed:
+                if table_name == second:
+                    with pytest.raises(psycopg.errors.LockNotAvailable):
+                        competitor.execute(create)
+                    blocked.append(root)
+                return generate_ddl(table_name, *args, **kwargs)
+
+            monkeypatch.setattr(postgresql, "generate_ddl", compete_then_generate)
+            writer = postgresql.PostgreSQLWriter(dsn)
+            try:
+                writer.setup(entity)
+            finally:
+                writer.close()
+            assert blocked == [root]
+            with pytest.raises(psycopg.errors.DuplicateTable):
+                competitor.execute(create)
+            columns = competitor.execute(
+                sql.SQL("SELECT * FROM {}").format(name)
+            ).description
+        assert columns is not None
+        assert [c.name for c in columns] == entity.schemas[root].names
+
+    def test_table_committed_while_setup_waits_for_it_survives(
+        self, entity: EntityDef, schemas: tuple[str, str, str]
+    ) -> None:
+        """setup() waits for a transaction already creating one of the tables, then stops once it commits (#320)."""
+        import psycopg
+        from psycopg import sql
+
+        from discogskit.writers import OutputExistsError
+        from discogskit.writers.postgresql import PostgreSQLWriter
+
+        target, _, dsn = schemas
+        table = entity.table_order[-1]
+        name = sql.Identifier(target, table)
+        app_name = f"discogskit_{uuid.uuid4().hex[:8]}"
+        waited = []
+
+        def commit_once_setup_waits(competitor: psycopg.Connection) -> None:
+            try:
+                with psycopg.connect(dsn, autocommit=True) as conn:
+                    deadline = time.monotonic() + 20
+                    while not waited and time.monotonic() < deadline:
+                        waited.extend(
+                            conn.execute(
+                                "SELECT pid FROM pg_stat_activity WHERE application_name = %s "
+                                "AND wait_event_type = 'Lock'",
+                                (app_name,),
+                            ).fetchall()
+                        )
+                        time.sleep(0.01)
+            finally:
+                competitor.commit()
+
+        # The timeout bounds the wait should the thread fail to commit.
+        writer = PostgreSQLWriter(
+            f"{dsn}%20-clock_timeout%3D30s&application_name={app_name}"
+        )
+        try:
+            with psycopg.connect(dsn) as competitor:
+                competitor.execute(sql.SQL("CREATE TABLE {} (x integer)").format(name))
+                competitor.execute(sql.SQL("INSERT INTO {} VALUES (42)").format(name))
+                thread = threading.Thread(
+                    args=(competitor,), target=commit_once_setup_waits
+                )
+                thread.start()
+                try:
+                    with pytest.raises(
+                        OutputExistsError, match=f"Can't create table {table} "
+                    ):
+                        writer.setup(entity)
+                finally:
+                    thread.join()
+        finally:
+            writer.close()
+        assert waited
+        self._assert_only_survivor(dsn, target, table)
+
+    @pytest.mark.parametrize("position", [0, -1], ids=["first", "last"])
+    def test_table_created_after_the_check_survives(
+        self,
+        entity: EntityDef,
+        monkeypatch: pytest.MonkeyPatch,
+        position: int,
+        schemas: tuple[str, str, str],
+    ) -> None:
+        """Another session's table, committed between the check and the creation, stops setup() (#320)."""
+        import psycopg
+        from psycopg import sql
+
+        from discogskit.writers import OutputExistsError
+        from discogskit.writers.postgresql import PostgreSQLWriter
+
+        target, _, dsn = schemas
+        table = entity.table_order[position]
+        writer = PostgreSQLWriter(dsn)
+        check = writer.check
+
+        def check_then_lose_the_race(entity: EntityDef) -> None:
+            check(entity)
+            with psycopg.connect(dsn) as conn:
+                name = sql.Identifier(target, table)
+                conn.execute(sql.SQL("CREATE TABLE {} (x integer)").format(name))
+                conn.execute(sql.SQL("INSERT INTO {} VALUES (42)").format(name))
+
+        monkeypatch.setattr(writer, "check", check_then_lose_the_race)
+        try:
+            with pytest.raises(OutputExistsError) as excinfo:
+                writer.setup(entity)
+        finally:
+            writer.close()
+        assert f"Can't create table {table} in schema {target}: " in str(excinfo.value)
+        self._assert_only_survivor(dsn, target, table)
+
+    def test_table_the_loading_role_cannot_read_needs_overwrite(
+        self, entity: EntityDef, pg_dsn: str
+    ) -> None:
+        """The schema's owner may drop another role's table without any grant on it, but must not (#320)."""
+        import psycopg
+        from psycopg import sql
+
+        from discogskit.writers import OutputExistsError
+        from discogskit.writers.postgresql import PostgreSQLWriter
+
+        suffix = uuid.uuid4().hex[:8]
+        loader, other, schema = (f"{n}_{suffix}" for n in ("loader", "other", "shared"))
+        names = {
+            "loader": sql.Identifier(loader),
+            "other": sql.Identifier(other),
+            "schema": sql.Identifier(schema),
+        }
+        parts = urlsplit(pg_dsn)
+        loader_dsn = parts._replace(
+            netloc=f"{loader}:pw@{parts.hostname}:{parts.port}"
+        ).geturl()
+        with psycopg.connect(pg_dsn, autocommit=True) as conn:
+            for statement in (
+                "CREATE ROLE {loader} LOGIN PASSWORD 'pw'",
+                "CREATE ROLE {other}",
+                "CREATE SCHEMA {schema} AUTHORIZATION {loader}",
+                "GRANT CREATE, USAGE ON SCHEMA {schema} TO {other}",
+                "SET ROLE {other}",
+                "CREATE TABLE {schema}.artists (id integer, private text)",
+                "INSERT INTO {schema}.artists VALUES (99, 'keep me')",
+                "RESET ROLE",
+            ):
+                conn.execute(sql.SQL(statement).format(**names))
+        try:
+            writer = PostgreSQLWriter(loader_dsn, schema=schema)
+            try:
+                with pytest.raises(OutputExistsError, match=r"\(e\.g\. artists\)"):
+                    writer.check(entity)
+                with pytest.raises(OutputExistsError, match=r"\(e\.g\. artists\)"):
+                    writer.setup(entity)
+            finally:
+                writer.close()
+            with psycopg.connect(pg_dsn) as conn:
+                tables = conn.execute(
+                    "SELECT tablename, tableowner FROM pg_tables WHERE schemaname = %s",
+                    (schema,),
+                ).fetchall()
+                rows = conn.execute(
+                    sql.SQL("SELECT id, private FROM {schema}.artists").format(**names)
+                ).fetchall()
+            assert tables == [("artists", other)]
+            assert rows == [(99, "keep me")]
+        finally:
+            with psycopg.connect(pg_dsn, autocommit=True) as conn:
+                conn.execute(sql.SQL("DROP SCHEMA {schema} CASCADE").format(**names))
+                conn.execute(sql.SQL("DROP ROLE {loader}, {other}").format(**names))
 
     def test_failed_write_connection_leaves_tables_untouched(
         self, entity, ipc_dict, schemas, monkeypatch

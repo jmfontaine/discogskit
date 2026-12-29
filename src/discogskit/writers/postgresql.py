@@ -426,6 +426,25 @@ class PostgreSQLWriter:
             )
         return schema
 
+    def _drop_tables(self, entity: EntityDef, schema: str) -> None:
+        """Drop ``entity``'s tables that exist in ``schema``. Raises ``OutputExistsError`` if other objects depend on
+        them."""
+        # One DROP for all tables: foreign keys between them don't block it, and
+        # PostgreSQL lists every outside dependent.
+        tables = sql.SQL(", ").join(
+            sql.Identifier(schema, t) for t in entity.table_order
+        )
+        try:
+            self._conn.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(tables))
+        except psycopg.errors.DependentObjectsStillExist as exc:
+            detail = exc.diag.message_detail or ""
+            dependents = "".join(f"\n  {line}" for line in detail.splitlines())
+            raise OutputExistsError(
+                f"Can't overwrite tables in schema {schema}: other objects "
+                f"depend on them.{dependents}\n"
+                "Drop or change those objects first, or load into another schema."
+            ) from None
+
     def cancel(self) -> None:
         """Ask the server to cancel any statement running on the write connections, e.g. a COPY waiting on a lock.
 
@@ -441,12 +460,15 @@ class PostgreSQLWriter:
         if self._overwrite:
             return
         # Only the current schema counts: a same-named table elsewhere on search_path is never ours.
+        # pg_class rather than information_schema.tables, which hides the tables
+        # this role has no privilege on. Relation kinds: table, partitioned table.
         schema = self._current_schema()
         existing = {
             row[0]
             for row in self._conn.execute(
-                "SELECT table_name FROM information_schema.tables "
-                "WHERE table_schema = %s AND table_type = 'BASE TABLE'",
+                "SELECT c.relname FROM pg_catalog.pg_class c "
+                "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = %s AND c.relkind IN ('p', 'r')",
                 (schema,),
             )
         }
@@ -459,7 +481,7 @@ class PostgreSQLWriter:
             )
 
     def setup(self, entity: EntityDef) -> None:
-        """Open the ADBC write connections, then drop/create tables in the current schema."""
+        """Open the ADBC write connections, then drop (with overwrite) and create tables in the current schema."""
         import adbc_driver_postgresql.dbapi as adbc_pg
 
         # Unqualified CREATE TABLE lands in current_schema(); every check and drop
@@ -492,28 +514,32 @@ class PostgreSQLWriter:
             self._adbc_conns = conns
             self._executor = ThreadPoolExecutor(max_workers=n)
 
-        # Drop and recreate tables in one transaction, so a refused drop leaves
-        # every table as it was. One DROP for all tables: foreign keys between
-        # them don't block it, and PostgreSQL lists every outside dependent.
+        # Drop and recreate tables in one transaction, so a refused drop or a
+        # conflicting table leaves every table as it was.
         t_ddl = time.perf_counter()
-        tables = sql.SQL(", ").join(
-            sql.Identifier(schema, t) for t in entity.table_order
-        )
         with self._conn.transaction():
-            try:
-                self._conn.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(tables))
-            except psycopg.errors.DependentObjectsStillExist as exc:
-                detail = exc.diag.message_detail or ""
-                dependents = "".join(f"\n  {line}" for line in detail.splitlines())
-                raise OutputExistsError(
-                    f"Can't overwrite tables in schema {schema}: other objects "
-                    f"depend on them.{dependents}\n"
-                    "Drop or change those objects first, or load into another schema."
-                ) from None
+            if self._overwrite:
+                self._drop_tables(entity, schema)
             for t in entity.table_order:
-                self._conn.execute(
-                    generate_ddl(t, entity.schemas[t], unlogged=self._unlogged)
-                )
+                try:
+                    self._conn.execute(
+                        generate_ddl(t, entity.schemas[t], unlogged=self._unlogged)
+                    )
+                except (
+                    psycopg.errors.DuplicateObject,
+                    psycopg.errors.DuplicateTable,
+                    # From the catalog's unique indexes: the other transaction was
+                    # still creating its table when this one started to.
+                    psycopg.errors.UniqueViolation,
+                ) as exc:
+                    if self._overwrite:
+                        raise
+                    raise OutputExistsError(
+                        f"Can't create table {t} in schema {schema}: a table or "
+                        "another object with that name already exists there. "
+                        f"No {entity.name} table was created or changed. Use "
+                        "--overwrite to replace existing tables."
+                    ) from exc
 
         n_tables = len(entity.table_order)
         mode_label = "unlogged " if self._unlogged else ""

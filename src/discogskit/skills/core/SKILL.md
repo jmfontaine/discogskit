@@ -156,6 +156,8 @@ Ctrl+C exits 130.
 | `Cannot detect entity from '<file>'` | The file name isn't `discogs_YYYYMMDD_<entity>.xml.gz`; rename it |
 | `two inputs for <entity>` / `same file given twice` | One dump per entity per run; split into several runs |
 | `Output files already exist in ...` / `Tables already exist in ...` | Pass `--overwrite`, or another `--output`, database or `--pg-schema` |
+| `Output file ... already exists: it appeared during the run` | Something else wrote it while `convert` ran; it's unchanged. The message names the `.partial-*` directory with the files not moved yet: move them by hand, or run again with `--overwrite` |
+| `Can't create table ... in schema ...` | Another session created that table, or a view or type has its name; none of that entity's tables was created or changed. Pass `--overwrite` to replace a table, or load into another schema |
 | `Can't overwrite tables in schema ...: other objects depend on them` | Your views or foreign keys use the tables; the message lists them. Drop them, or load into another schema |
 | `<name>.xml exists but wasn't written by discogskit` / `... was replaced or modified after discogskit wrote it` / `... can't be confirmed as discogskit's` | A `.xml` next to the dump that may not be discogskit's; move it away (ask first) |
 | `unsupported compression '<codec>' for <format>` | Parquet takes `zstd`, `snappy`, `gzip`, `brotli`, `none`; JSONL `gzip`, `bzip2`, `none` |
@@ -171,9 +173,11 @@ tables: re-run the whole load with `--overwrite`.
 `convert` writes into an `<entity>.partial-*` directory and moves the files into place only once all are complete,
 so a run that fails before that leaves earlier output untouched. If the move itself fails, files already moved
 sit next to the older ones, and the error names the `.partial-*` directory that holds the rest: move them by hand,
-or run again with `--overwrite`. A `.partial-*` directory left by a killed run, with no run still writing to it, is
-safe to delete. A failed `convert` removes an output directory it created and left empty, and a `load` that fails
-before its input is checked creates no SQLite file.
+or run again with `--overwrite`. On Linux and macOS, without `--overwrite`, on a filesystem without hard links such as
+exFAT, the files are copied into place instead: Ctrl+C then can leave an incomplete file and deletes the finished files
+not in place yet, so run again with `--overwrite`. A `.partial-*` directory left by a killed run, with no run still
+writing to it, is safe to delete. A failed `convert` removes an output directory it created and left empty, and a `load`
+that fails before its input is checked creates no SQLite file.
 
 ## Reference docs
 
