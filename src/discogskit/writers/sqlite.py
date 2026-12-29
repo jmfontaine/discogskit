@@ -16,6 +16,10 @@ and restores the journal mode the file had before the load, since WAL mode persi
 existing tables, drops them (with overwrite only) and creates the new ones in one transaction, so without overwrite a
 table another connection just created stays, and a failing drop leaves every table in place.
 
+With foreign keys enforced, SQLite deletes a table's rows before dropping it, which runs the ``ON DELETE`` actions of
+the tables that reference it: ``CASCADE`` deletes a user's own rows without any error. So with ``fk``, ``check()``
+refuses to replace a table that one outside the entity references, whether that one has rows or not.
+
 Connecting creates a missing database file, so the writer connects to a missing one only in ``setup()``, once the
 pipeline has checked its input: a run that fails before that leaves no file behind. Until then, a probe file shows
 that the directory can hold it, so an unusable path still fails before any work.
@@ -27,6 +31,7 @@ import json
 import os
 import signal
 import sqlite3
+import string
 import tempfile
 import threading
 import time
@@ -106,17 +111,30 @@ def _index_ddl(table_name: str, column: str) -> str:
     )
 
 
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+def _fold(name: str) -> str:
+    """``name`` as SQLite compares it: without regard to ASCII case only. ``str.lower()`` would also match other
+    letters, such as the Kelvin sign (U+212A) with ``k``, and so take a user's table for one of the entity's."""
+    return name.translate(_ASCII_LOWER)
+
+
 def _references_into(conn: sqlite3.Connection, tables: list[str]) -> list[str]:
-    """``"<table> references <target>"`` for each foreign key from a table outside ``tables`` into one of them."""
-    # SQLite matches table names without regard to ASCII case.
-    targets = {t.lower(): t for t in tables}
+    """``"<table> references <target>"`` for each foreign key from a table outside ``tables`` into an existing one of
+    them. A foreign key can also name a table that doesn't exist (yet): there's nothing to drop then."""
+    names = [
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    ]
+    existing = {_fold(name) for name in names}
+    targets = {_fold(t): t for t in tables if _fold(t) in existing}
     references = set()
-    names = conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-    for (name,) in names.fetchall():
-        if name.lower() in targets:
+    for name in names:
+        if _fold(name) in targets:
             continue
         for row in conn.execute(f"PRAGMA foreign_key_list({_quote(name)})"):
-            target = targets.get(row[2].lower())
+            target = targets.get(_fold(row[2]))
             if target is not None:
                 references.add(f"{name} references {target}")
     return sorted(references)
@@ -193,6 +211,16 @@ class SQLiteWriter:
         self._journal_mode: str | None = None
         self._list_columns: dict[str, set[int]] = {}
 
+    def _check_references(self, entity: EntityDef) -> None:
+        """Raise ``sqlite3.IntegrityError`` if a table outside ``entity`` references one of its tables."""
+        references = _references_into(self._connection(), entity.table_order)
+        if references:
+            raise sqlite3.IntegrityError(
+                f"Can't replace the {entity.name} tables in {self._path}: {', '.join(references)}, and --fk "
+                f"enforces foreign keys. The {entity.name} tables and those referencing them are unchanged. Remove "
+                "these references, or load without --fk."
+            )
+
     def _connection(self) -> sqlite3.Connection:
         """The connection to the database, opened (and the file created, if missing) on first use."""
         if self._conn is None:
@@ -224,19 +252,22 @@ class SQLiteWriter:
         stops at Ctrl+C on its own."""
 
     def check(self, entity: EntityDef) -> None:
-        """Raise ``OutputExistsError`` if any of ``entity``'s tables exists and overwrite is off."""
-        if self._overwrite:
-            return
+        """Raise ``OutputExistsError`` if any of ``entity``'s tables exists and overwrite is off, or
+        ``sqlite3.IntegrityError`` if overwrite and ``fk`` are on and a table outside ``entity`` references one."""
         if self._conn is None and not os.path.lexists(self._abspath):
+            return
+        if self._overwrite:
+            if self._fk:
+                self._check_references(entity)
             return
         # SQLite matches table names without regard to ASCII case: setup() would drop a user's "Artists" as "artists".
         existing = {
-            row[0].lower()
+            _fold(row[0])
             for row in self._connection().execute(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             )
         }
-        conflict = existing & {t.lower() for t in entity.table_order}
+        conflict = existing & {_fold(t) for t in entity.table_order}
         if conflict:
             example = min(conflict)
             raise OutputExistsError(
@@ -246,7 +277,7 @@ class SQLiteWriter:
 
     def setup(self, entity: EntityDef) -> None:
         """Apply PRAGMAs, drop (with overwrite) and create tables."""
-        # Checked again here, before changing the file: tables can appear after the caller's own check().
+        # Checked again here, before changing the file: tables and references can appear after the caller's own check().
         self.check(entity)
         conn = self._connection()
         cur = conn.cursor()
@@ -259,17 +290,17 @@ class SQLiteWriter:
             cur.execute("PRAGMA cache_size=-64000")
             cur.execute("PRAGMA temp_store=MEMORY")
 
-            if self._fk:
-                cur.execute("PRAGMA foreign_keys=ON")
+            # Set either way: SQLite can be built with enforcement on by default (SQLITE_DEFAULT_FOREIGN_KEYS).
+            cur.execute(f"PRAGMA foreign_keys={'ON' if self._fk else 'OFF'}")
         except sqlite3.OperationalError as exc:
             # E.g. a read-only file or directory: WAL mode writes the file and creates files beside it.
             raise sqlite3.OperationalError(
                 f"Can't write to the SQLite database {self._path}: {exc}"
             ) from exc
 
-        # Drop and recreate tables in one transaction, so a refused drop (e.g. a user table referencing the root
-        # table, with --fk) leaves every table as it was. IMMEDIATE takes the write lock now, so no other connection
-        # can create a table between the last check and the commit.
+        # Drop and recreate tables in one transaction, so a failure leaves every table as it was. IMMEDIATE takes the
+        # write lock now, so no other connection can create a table, or a reference to one of these, between the last
+        # check and the commit.
         t_ddl = time.perf_counter()
         root = entity.table_order[0]
         fk_col = entity.fk_column
@@ -289,15 +320,6 @@ class SQLiteWriter:
                 )
                 cur.execute(ddl)
             conn.commit()
-        except sqlite3.IntegrityError as exc:
-            conn.rollback()
-            references = _references_into(conn, entity.table_order)
-            if not references:
-                raise
-            raise sqlite3.IntegrityError(
-                f"Can't replace the {entity.name} tables in {self._path}: {', '.join(references)}, and --fk "
-                f"enforces foreign keys ({exc}). Every table is unchanged."
-            ) from exc
         except BaseException:
             conn.rollback()
             raise

@@ -33,6 +33,8 @@ if TYPE_CHECKING:
 
     from discogskit.entities import EntityDef
 
+_ON_DELETE_ACTIONS = ["CASCADE", "NO ACTION", "RESTRICT", "SET DEFAULT", "SET NULL"]
+
 
 @pytest.mark.parametrize("fk", [False, True], ids=["no-fk", "fk"])
 @pytest.mark.parametrize(
@@ -564,41 +566,211 @@ class TestSQLiteWriter:
             f"Can't write to the SQLite database {db_path}: "
         )
 
-    def test_failing_drop_keeps_every_table(self, tmp_path, entity, ipc_dict):
-        """With --fk, a user table referencing artists blocks the drop; setup() rolls back every drop and names it."""
+    @staticmethod
+    def _dump(db_path: str) -> list[str]:
+        """Every object's SQL and every row in the database."""
+        conn = sqlite3.connect(db_path)
+        try:
+            return list(conn.iterdump())
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _execute(db_path: str, *statements: str) -> None:
+        conn = sqlite3.connect(db_path)
+        try:
+            # Some statements add rows that reference nothing; SQLite can be built to refuse them by default.
+            conn.execute("PRAGMA foreign_keys=OFF")
+            for statement in statements:
+                conn.execute(statement)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_overwrite_with_fk_allows_internal_references(
+        self, tmp_path: Path, entity: EntityDef, ipc_dict: dict[str, pa.Buffer]
+    ) -> None:
+        """The entity's own foreign keys, and a user's between their own tables, don't stop the replacement."""
         db_path = str(tmp_path / "test.db")
         self._load(db_path, entity, ipc_dict, fk=True)
-        conn = sqlite3.connect(db_path)
-        conn.execute(
-            "CREATE TABLE my_notes (artist_id INTEGER REFERENCES artists(id), note TEXT)"
+        self._execute(
+            db_path,
+            "CREATE TABLE my_tags (id INTEGER PRIMARY KEY)",
+            "CREATE TABLE my_notes (tag_id REFERENCES my_tags(id) ON DELETE CASCADE)",
+            "INSERT INTO my_tags VALUES (1)",
+            "INSERT INTO my_notes VALUES (1)",
         )
-        conn.execute("INSERT INTO my_notes VALUES (1, 'keep me')")
-        conn.execute("CREATE TABLE my_tags (tag TEXT PRIMARY KEY)")
-        conn.commit()
-        before = {
-            t: conn.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0]
-            for t in [*entity.table_order, "my_notes", "my_tags"]
-        }
+        before = self._dump(db_path)
+        self._execute(db_path, "UPDATE artists SET name = 'stale'")
+        self._load(db_path, entity, ipc_dict, fk=True, overwrite=True)
+        assert sorted(self._dump(db_path)) == sorted(before)
+
+    def test_overwrite_with_fk_allows_references_to_missing_tables(
+        self, tmp_path: Path, entity: EntityDef, ipc_dict: dict[str, pa.Buffer]
+    ) -> None:
+        """A user table can reference artists before the first load: there's nothing to replace yet."""
+        db_path = str(tmp_path / "test.db")
+        self._execute(
+            db_path,
+            "CREATE TABLE my_notes (artist_id REFERENCES artists(id) ON DELETE CASCADE)",
+            "INSERT INTO my_notes VALUES (1)",
+        )
+        self._load(db_path, entity, ipc_dict, fk=True, overwrite=True)
+        conn = sqlite3.connect(db_path)
+        assert conn.execute("SELECT * FROM my_notes").fetchall() == [(1,)]
+        assert conn.execute("SELECT count(*) FROM artists").fetchone() == (2,)
         conn.close()
 
+    def test_overwrite_with_fk_folds_only_ascii_case(self, tmp_path: Path) -> None:
+        """To SQLite, a table named ``release_tracks`` with a Kelvin sign for its k isn't ``release_tracks``, though
+        ``str.lower()`` makes them equal: it's a user's own, and its reference counts (#321)."""
+        entity = ENTITIES["releases"]
+        db_path = str(tmp_path / "test.db")
+        writer = SQLiteWriter(db_path, fk=True)
+        try:
+            writer.setup(entity)
+        finally:
+            writer.close()
+        name = "release_trac\N{KELVIN SIGN}s"
+        self._execute(
+            db_path,
+            f'CREATE TABLE "{name}" (release_id REFERENCES releases(id) ON DELETE CASCADE)',
+        )
         writer = SQLiteWriter(db_path, fk=True, overwrite=True)
         try:
-            with pytest.raises(sqlite3.IntegrityError) as excinfo:
+            with pytest.raises(
+                sqlite3.IntegrityError, match=f": {name} references releases, "
+            ):
                 writer.setup(entity)
         finally:
             writer.close()
 
-        assert str(excinfo.value) == (
+    def test_overwrite_with_fk_names_every_external_reference(
+        self, tmp_path: Path, entity: EntityDef, ipc_dict: dict[str, pa.Buffer]
+    ) -> None:
+        db_path = str(tmp_path / "test.db")
+        self._load(db_path, entity, ipc_dict, fk=True)
+        self._execute(
+            db_path,
+            "CREATE TABLE my_notes (artist_id REFERENCES artists(id), alias REFERENCES artist_aliases(name))",
+            'CREATE TABLE "my ""tags""" (artist_id REFERENCES artists(id), note REFERENCES my_notes(rowid))',
+        )
+        writer = SQLiteWriter(db_path, fk=True, overwrite=True)
+        try:
+            with pytest.raises(sqlite3.IntegrityError) as excinfo:
+                writer.check(entity)
+        finally:
+            writer.close()
+        assert (
+            ': my "tags" references artists, my_notes references artist_aliases, my_notes references artists, and '
+        ) in str(excinfo.value)
+
+    @pytest.mark.parametrize("rows", [True, False], ids=["rows", "empty"])
+    @pytest.mark.parametrize("action", _ON_DELETE_ACTIONS)
+    def test_overwrite_with_fk_refuses_external_references(
+        self,
+        tmp_path: Path,
+        entity: EntityDef,
+        ipc_dict: dict[str, pa.Buffer],
+        action: str,
+        rows: bool,
+    ) -> None:
+        """With --fk, a user table referencing artists stops the replacement, whatever its ON DELETE action and even
+        without rows: dropping artists would run the action, e.g. delete the user's rows (#321)."""
+        db_path = str(tmp_path / "test.db")
+        self._load(db_path, entity, ipc_dict, fk=True)
+        self._execute(
+            db_path,
+            "CREATE TABLE my_notes (note TEXT, artist_id INTEGER DEFAULT NULL "
+            f"REFERENCES Artists(id) ON DELETE {action})",
+            *(["INSERT INTO my_notes VALUES ('keep me', 1)"] if rows else []),
+            "CREATE TABLE my_tags (tag TEXT PRIMARY KEY)",
+        )
+        before = self._dump(db_path)
+        message = (
             f"Can't replace the artists tables in {db_path}: my_notes references artists, and --fk enforces "
-            "foreign keys (FOREIGN KEY constraint failed). Every table is unchanged."
+            "foreign keys. The artists tables and those referencing them are unchanged. Remove these references, or "
+            "load without --fk."
         )
 
-        conn = sqlite3.connect(db_path)
-        after = {
-            t: conn.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0] for t in before
-        }
-        conn.close()
-        assert after == before
+        writer = SQLiteWriter(db_path, fk=True, overwrite=True)
+        try:
+            for method in (writer.check, writer.setup):
+                with pytest.raises(sqlite3.IntegrityError) as excinfo:
+                    method(entity)
+                assert str(excinfo.value) == message
+        finally:
+            writer.close()
+        assert self._dump(db_path) == before
+
+    @pytest.mark.parametrize("default_on", [False, True], ids=["off", "default-on"])
+    @pytest.mark.parametrize("action", _ON_DELETE_ACTIONS)
+    def test_overwrite_without_fk_keeps_external_rows(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        entity: EntityDef,
+        ipc_dict: dict[str, pa.Buffer],
+        action: str,
+        default_on: bool,
+    ) -> None:
+        """Without --fk, the tables are replaced and a user table referencing them keeps its rows, even when SQLite
+        is built to enforce foreign keys by default (#321)."""
+        db_path = str(tmp_path / "test.db")
+        self._load(db_path, entity, ipc_dict)
+        self._execute(
+            db_path,
+            f"CREATE TABLE my_notes (note TEXT, artist_id INTEGER REFERENCES artists(id) ON DELETE {action})",
+            "INSERT INTO my_notes VALUES ('keep me', 1), ('me too', 999)",
+        )
+        before = self._dump(db_path)
+        self._execute(db_path, "UPDATE artists SET name = 'stale'")
+
+        if default_on:
+            connect = sqlite3.connect
+
+            def connect_enforcing(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+                conn = connect(*args, **kwargs)
+                conn.execute("PRAGMA foreign_keys=ON")
+                return conn
+
+            monkeypatch.setattr(sqlite3, "connect", connect_enforcing)
+        self._load(db_path, entity, ipc_dict, overwrite=True)
+        assert sorted(self._dump(db_path)) == sorted(before)
+
+    def test_reference_created_after_the_check_stops_overwrite(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        entity: EntityDef,
+        ipc_dict: dict[str, pa.Buffer],
+    ) -> None:
+        """Another connection's reference, committed before setup() locks the database, stops setup() (#321)."""
+        db_path = str(tmp_path / "test.db")
+        self._load(db_path, entity, ipc_dict, fk=True)
+        writer = SQLiteWriter(db_path, fk=True, overwrite=True)
+        check = writer.check
+        dumps: list[list[str]] = []
+
+        def check_then_lose_the_race(entity: EntityDef) -> None:
+            check(entity)
+            if not dumps:
+                self._execute(
+                    db_path,
+                    "CREATE TABLE my_notes (artist_id REFERENCES artists(id) ON DELETE CASCADE)",
+                    "INSERT INTO my_notes VALUES (1)",
+                )
+                dumps.append(self._dump(db_path))
+
+        monkeypatch.setattr(writer, "check", check_then_lose_the_race)
+        try:
+            with pytest.raises(
+                sqlite3.IntegrityError, match="my_notes references artists"
+            ):
+                writer.setup(entity)
+        finally:
+            writer.close()
+        assert [self._dump(db_path)] == dumps
 
     def test_lists_are_stored_as_unescaped_compact_json(self, tmp_path, entity):
         xml = (

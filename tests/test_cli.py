@@ -1045,6 +1045,39 @@ class TestOptionMinimums:
 
 
 class TestFkOption:
+    def test_external_reference_stops_the_run_before_the_first_entity(
+        self, tmp_path: Path
+    ) -> None:
+        """With --fk --overwrite, a user table referencing the second entity's tables stops the run before the first
+        entity's tables are replaced (#321)."""
+        artists = tmp_path / "discogs_20260301_artists.xml.gz"
+        labels = tmp_path / "discogs_20260301_labels.xml.gz"
+        write_dump(artists, "artists", ARTISTS_XML)
+        write_dump(labels, "labels", LABELS_XML)
+        db = tmp_path / "out.db"
+        args = ["load", str(artists), str(labels), "--dsn", str(db), "--fk"]
+        args += ["--parse-workers", "1", "--no-progress"]
+        result = runner.invoke(app, args)
+        assert result.exit_code == 0, unstyle(result.output)
+
+        conn = sqlite3.connect(db)
+        conn.execute("UPDATE artists SET name = 'not replaced'")
+        conn.execute(
+            "CREATE TABLE my_notes (label_id REFERENCES labels(id) ON DELETE CASCADE)"
+        )
+        conn.execute("INSERT INTO my_notes SELECT id FROM labels")
+        conn.commit()
+        before = list(conn.iterdump())
+        conn.close()
+
+        result = runner.invoke(app, [*args, "--overwrite"])
+        assert result.exit_code == 1
+        assert "my_notes references labels" in " ".join(unstyle(result.output).split())
+        conn = sqlite3.connect(db)
+        after = list(conn.iterdump())
+        conn.close()
+        assert after == before
+
     def test_fk_declared_in_sqlite(self, tmp_path: Path) -> None:
         """--fk (renamed from --pg-fk, #38) reaches SQLite: the child tables declare their keys.
 
