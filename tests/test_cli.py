@@ -1256,6 +1256,84 @@ class TestStrict:
         assert self._published(target, tmp_path)
 
 
+class TestMalformedXmlAfterTheLastRecord:
+    """A run published output from a dump with a malformed comment at its end, which no parse worker reads, and a load
+    with --overwrite dropped the existing tables before it failed on a second document (#328)."""
+
+    @pytest.mark.parametrize(
+        "closer, tail, error",
+        [
+            (
+                b"</artists>",
+                b"<!-- \0 -->",
+                "Malformed XML after the last <artist> record at byte 52: ",
+            ),
+            *(
+                (
+                    closer,
+                    b"<artists><artist><id>8</id></artist><!-- c --><artist/></artists>",
+                    "Unexpected markup at byte 36, before the <artist> record at byte ",
+                )
+                for closer in (
+                    b"</artists>",
+                    b"</wrong>",
+                    b"</artists\xff>",
+                    b"<!-- cut",
+                )
+            ),
+        ],
+        ids=[
+            "nul-in-comment",
+            "second-document",
+            "second-document-after-wrong-closer",
+            "second-document-after-invalid-utf8-closer",
+            "second-document-after-cut-comment",
+        ],
+    )
+    @pytest.mark.parametrize("strict", [True, False])
+    @pytest.mark.parametrize("target", TestStrict._TARGETS)
+    def test_fails_before_touching_the_output(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        closer: bytes,
+        error: str,
+        strict: bool,
+        tail: bytes,
+        target: str,
+        tmp_path: Path,
+    ) -> None:
+        _widen_console(monkeypatch)
+        good_dir, bad_dir = tmp_path / "good", tmp_path / "bad"
+        good_dir.mkdir()
+        bad_dir.mkdir()
+        good = write_dump(good_dir / _ENTITY_FILE, "artists", ARTISTS_XML)
+        records = b"<artists><artist><id>9</id></artist>"
+        bad = bad_dir / _ENTITY_FILE
+        bad.write_bytes(gzip.compress(records + closer + b"\n" + tail + b"\n"))
+        output = tmp_path / ("out.db" if target == "sqlite" else "out")
+
+        def output_bytes() -> dict[Path, bytes]:
+            paths = [output, *output.rglob("*")]
+            return {path: path.read_bytes() for path in paths if path.is_file()}
+
+        def run_bad(*options: str) -> None:
+            args = [*TestStrict._args(target, bad, tmp_path), *options]
+            result = runner.invoke(app, [*args, "--strict"] if strict else args)
+            message = unstyle(result.output)
+            assert result.exit_code == 1, message
+            assert f"{bad.with_suffix('')}: {error}" in message
+
+        run_bad()
+        assert not output.exists()
+
+        result = runner.invoke(app, TestStrict._args(target, good, tmp_path))
+        assert result.exit_code == 0, unstyle(result.output)
+        before = output_bytes()
+        assert before
+        run_bad("--overwrite")
+        assert output_bytes() == before
+
+
 class TestFailedRunLeavesNoNewOutput:
     """A failed run removes the database file or output directory it created and left empty (#194), never one that
     existed before."""

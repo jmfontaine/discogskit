@@ -9,7 +9,8 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Generator
+import tracemalloc
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from functools import partial
 
@@ -67,6 +68,22 @@ def _rss_bytes() -> int:
         text=True,
     ).stdout
     return int(out) * 1024
+
+
+def _traced_peak(function: Callable[[], object]) -> int:
+    """The most bytes ``function`` held at once, as tracemalloc counts them."""
+    # Tracing may already be on (PYTHONTRACEMALLOC), with earlier allocations counted.
+    was_tracing = tracemalloc.is_tracing()
+    tracemalloc.start()
+    try:
+        before, _ = tracemalloc.get_traced_memory()
+        tracemalloc.reset_peak()
+        function()
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+    return peak - before
 
 
 @pytest.mark.skipif(
@@ -499,12 +516,24 @@ class TestSplitFinderStrictValidation:
             find_splits(str(f), 64)
 
     def test_unclosed_record_at_eof_raises(self, tmp_path, find_splits):
-        """An element still open at end of file (missing closing tag, or a truncated file) must fail loudly."""
-        items = b"".join(f"<item>{i}</item>\n".encode() for i in range(30))
+        """An element still open at end of file (missing closing tag, or a truncated file) must fail loudly, saying
+        where the complete records end."""
+        items = b"<items>" + b"\n<item>1</item>" * 30
         f = tmp_path / "test.xml"
-        f.write_bytes(b"<items>\n" + items + b"<item>cut off here")
+        f.write_bytes(items + b"\n<item>cut off <item>here")
 
-        with pytest.raises(ValueError, match="unclosed"):
+        with pytest.raises(ValueError) as info:
+            find_splits(str(f), 64)
+
+        assert str(info.value) == (
+            f"{f}: 2 unclosed <item> element(s) at end of file, at or after byte {len(items)}"
+        )
+
+    def test_unclosed_first_record_raises_with_offset(self, tmp_path, find_splits):
+        f = tmp_path / "test.xml"
+        f.write_bytes(b"<items>\n<item>cut off here")
+
+        with pytest.raises(ValueError, match="at end of file, at or after byte 8$"):
             find_splits(str(f), 64)
 
     def test_trailing_self_closing_record_is_included(self, tmp_path, find_splits):
@@ -694,6 +723,285 @@ class TestSplitFinderStrictValidation:
 
         with pytest.raises(ValueError, match="Expected </items>"):
             find_splits(str(f), 64)
+
+    @pytest.mark.parametrize(
+        "markup",
+        [
+            b"<!---->",
+            b"<!-- a - b -->",
+            "<!-- \t\r\n\x7f é € \U0001f3b5 -->".encode(),
+            b"<!-- <?xml version='1.0'?> </items> -->",
+            b"<?p?>",
+            b"<?xml-stylesheet href='a.xsl'?>",
+            b"<?_a:b.c-1 -- ? > <x> ?>",
+            "<?\u0370\u00b7 é?>".encode(),
+        ],
+        ids=[
+            "empty-comment",
+            "lone-hyphen",
+            "comment-characters",
+            "markup-in-comment",
+            "target-only-pi",
+            "xml-prefixed-pi",
+            "pi-punctuation",
+            "non-ascii-pi-target",
+        ],
+    )
+    def test_valid_markup_is_accepted_on_both_sides_of_the_closer(
+        self, tmp_path, find_splits, markup
+    ):
+        record = b"<item>1</item>"
+        f = tmp_path / "test.xml"
+        f.write_bytes(b"<items>" + record + markup + b"</items>" + markup)
+
+        assert find_splits(str(f), 64) == [(7, 7 + len(record))]
+
+    @pytest.mark.parametrize("before_closer", [True, False], ids=["before", "after"])
+    @pytest.mark.parametrize(
+        "markup, offset, what",
+        [
+            (b"<!-- a\0b -->", 6, "character U+0000"),
+            (b"<?pi \x1f?>", 5, "character U+001F"),
+            ("<!-- é\uffff -->".encode(), 7, "character U+FFFF"),
+            (b"<!-- bad -- comment -->", 9, "'--' inside a comment"),
+            (b"<!-- bad --->", 9, "'--' inside a comment"),
+            (b"<!-- \xff -->", 5, "invalid UTF-8"),
+            (b"<!-- caf\xc3-->", 8, "invalid UTF-8"),
+            (b"<?pi \xed\xa0\x80?>", 5, "invalid UTF-8"),
+            (b'<?xml version="1.0"?>', 2, "the name 'xml'"),
+            (b"<?XmL x?>", 2, "the name 'XmL'"),
+            (b"<??>", 2, "a processing instruction without a valid name"),
+            (b"<? pi?>", 2, "a processing instruction without a valid name"),
+            (b"<?1pi?>", 2, "a processing instruction without a valid name"),
+            (b"<?p$i x?>", 3, "a processing instruction without a valid name"),
+        ],
+        ids=[
+            "nul-in-comment",
+            "control-character-in-pi",
+            "noncharacter",
+            "double-hyphen",
+            "hyphen-before-comment-end",
+            "invalid-utf8",
+            "truncated-utf8",
+            "utf8-surrogate",
+            "second-xml-declaration",
+            "reserved-name-other-case",
+            "empty-pi",
+            "space-before-pi-target",
+            "digit-pi-target",
+            "bad-character-in-pi-target",
+        ],
+    )
+    def test_malformed_markup_after_last_record_raises_with_offset(
+        self, tmp_path, find_splits, markup, offset, what, before_closer
+    ):
+        """No chunk carries what follows the last record, so no parse worker rejects it (#328)."""
+        head = b"<items><item>1</item>\n"
+        if not before_closer:
+            head += b"</items>\n"
+        f = tmp_path / "test.xml"
+        f.write_bytes(head + markup + (b"\n</items>" if before_closer else b"\n"))
+
+        with pytest.raises(ValueError) as info:
+            find_splits(str(f), 64)
+
+        assert str(info.value).startswith(
+            f"{f}: Malformed XML after the last <item> record at byte {len(head) + offset}: {what}"
+        )
+
+    @pytest.mark.parametrize(
+        "before, markup",
+        [
+            (b"", b"</items >"),
+            (b"", b"</items x>"),
+            (b"", b"</items"),
+            (b"", b"</items\xff>"),
+            (b"", "</items\u00a0>".encode()),
+            (b"", "</itemsé>".encode()),
+            (b"", b"</wrong>"),
+            (b"", b"</>"),
+            (b"", b"< /items>"),
+            (b"", b"<items>"),
+            (b"", b"<items a>"),
+            (b"\n<!-- </items> --><?p </items>?>\n", b"</items>"),
+            (b"text<![CDATA[ ]]>", b"</items>"),
+            (b"<a b='>' c=\"'\"><a></a><c d='>'/></a>", b"</wrong>"),
+            (b"<a><items></items>", b"</items>"),
+            (b"<a>", b"</wrong>"),
+            (b"<a><b c='>'/></a>", b"</items>"),
+            (b"<a/>", b"<\\items>"),
+            (b"<a/>", b"<\\items"),
+            (b"", b"<a><items>"),
+            (b"", b"<!DOCTYPE <items>"),
+            (b"", b"<a b='"),
+            (b"", b"< items>"),
+            (b"", b"<\\items/>"),
+            (b"", b"<a\xff/>"),
+            (b"", b"<a b/>"),
+            (b"<?xml-stylesheet x?>", b"<?xml version='1.0'?>"),
+            (b"<!-- c -->", b"<!--cut<items><item/><!-- c -->"),
+            (b"<?p x?>", b"<?cut<items><item/><?p x?>"),
+            (b"", b"<?1 x?>"),
+            (b"", b"<![CDATA[cut<items><item/><![CDATA[x]]>"),
+        ],
+        ids=[
+            "closer",
+            "closer-with-attribute",
+            "unclosed-closer",
+            "invalid-utf8",
+            "non-name-character",
+            "longer-name",
+            "wrong-name",
+            "no-name",
+            "space-before-slash",
+            "missing-closer",
+            "missing-closer-bad-attribute",
+            "after-comment-and-pi",
+            "after-text-and-cdata",
+            "after-stray-elements",
+            "in-stray-element",
+            "wrong-name-in-stray-element",
+            "after-quoted-bracket",
+            "backslash-closer",
+            "unclosed-backslash-closer",
+            "missing-closer-in-stray-element",
+            "doctype",
+            "unclosed-quote",
+            "space-before-name",
+            "self-closing-backslash-closer",
+            "invalid-utf8-name",
+            "bad-attribute",
+            "xml-declaration",
+            "cut-comment",
+            "cut-pi",
+            "bad-pi-name",
+            "cut-cdata",
+        ],
+    )
+    @pytest.mark.parametrize(
+        "second",
+        [b"\n<items>\n<item>2</item>\n</items>\n", b"<item/>"],
+        ids=["document", "record"],
+    )
+    def test_misplaced_markup_between_records_raises_with_offset(
+        self, tmp_path, find_splits, before, markup, second
+    ):
+        """With a good closer at the end, the split accepted these and left the failure to a parse worker, after a load
+        with --overwrite had dropped the existing tables (#328)."""
+        head = b"<items><item>1<items><item/></items></item>" + before
+        f = tmp_path / "test.xml"
+        f.write_bytes(head + markup + second)
+        record = len(head + markup) + second.index(
+            b"<item>" if b"<item>" in second else b"<item/>"
+        )
+
+        with pytest.raises(ValueError) as info:
+            find_splits(str(f), 1)
+
+        assert str(info.value).startswith(
+            f"{f}: Unexpected markup at byte {len(head)}, before the <item> record at byte {record}: "
+        )
+
+    @pytest.mark.parametrize(
+        "between",
+        [
+            b" \t\r\n",
+            b"<!-- </items> <items> --><?p </items>?>",
+            b"text",
+            b"<other/>",
+            b"<other a='>' b=\"/>'\">x<items></items><items/><other></other ></other>",
+            b"<![CDATA[ \n]]>",
+            b"<!----><?p?><?p ?>",
+            b"<?" + b"p" * 2000 + b" x?>",
+        ],
+        ids=[
+            "whitespace",
+            "comment-and-pi",
+            "text",
+            "empty",
+            "nested",
+            "blank-cdata",
+            "empty-comment-and-pis",
+            "long-pi-name",
+        ],
+    )
+    def test_other_content_between_records_is_left_to_the_workers(
+        self, tmp_path, find_splits, between
+    ):
+        """Workers skip comments and processing instructions, and name the stray content they reject."""
+        records = b"<item><items>1</items></item>" + between + b"<item/>"
+        f = tmp_path / "test.xml"
+        f.write_bytes(b"<items>" + records + b"</items>")
+
+        assert find_splits(str(f), 1 << 20) == [(7, 7 + len(records))]
+
+    @pytest.mark.parametrize(
+        "gap",
+        [
+            b"<a>" + b"<b/>" * 100_000 + b"</a>",
+            b"<a" + b" x='1'" * 300_000 + b"/>",
+            b"<a x='" + b">" * (2 << 20) + b"'/>",
+            b"<!--" + b"- " * (1 << 20) + b"-->text",
+            b" " * (2 << 20) + b"text",
+        ],
+        ids=["elements", "attributes", "long-value", "comment", "whitespace"],
+    )
+    def test_long_gap_is_checked_in_linear_time_and_bounded_memory(self, tmp_path, gap):
+        f = tmp_path / "test.xml"
+        f.write_bytes(b"<items><item/>" + gap + b"<item/></items>")
+
+        with _time_limit(10.0, "the check between two records"):
+            peak = _traced_peak(
+                partial(find_split_points, str(f), 1 << 30, "item", "items")
+            )
+
+        assert peak < 1 << 20
+
+    @pytest.mark.parametrize("bad", [b"\0", b"\xff"], ids=["nul", "invalid-utf8"])
+    @pytest.mark.parametrize("padding", range(4))
+    def test_bad_character_past_the_first_slice_is_located(
+        self, tmp_path, monkeypatch, bad, padding
+    ):
+        """Slices that end inside a multi-byte character neither reject it nor shift the offset of what follows."""
+        monkeypatch.setattr(_split, "_CHECK_BYTES", 8)
+        head = b"<items><item/></items><!--" + b"x" * padding
+        good = "é€\U0001f3b5".encode() * 10
+        f = tmp_path / "test.xml"
+        f.write_bytes(head + good + b"-->")
+        assert find_split_points(str(f), 64, "item", "items") == [(7, 14)]
+        f.write_bytes(head + good + bad + b"-->")
+
+        with pytest.raises(ValueError, match=rf"at byte {len(head + good)}: "):
+            find_split_points(str(f), 64, "item", "items")
+
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            b"</items>" + b"\n" * (4 << 20),
+            b"<!--" + b"- " * (2 << 20) + b"--></items>",
+            b"</items><!--" + "é".encode() * (2 << 20) + b"-->",
+            b"</items><?pi " + b"? " * (2 << 20) + b"?>",
+            b"</items><?" + b"p" * (4 << 20) + b"?>",
+            b"</items>" + b"<!-- x -->\n" * 100_000,
+        ],
+        ids=[
+            "whitespace",
+            "hyphens-in-comment",
+            "non-ascii-comment",
+            "question-marks-in-pi",
+            "pi-target",
+            "many-comments",
+        ],
+    )
+    def test_long_valid_tail_is_checked_in_bounded_memory(self, tmp_path, tail):
+        """A streaming parser would hold each whole comment, and a regex that can backtrack a state for every
+        repetition: 4 MiB of whitespace took over 500 MiB."""
+        f = tmp_path / "test.xml"
+        f.write_bytes(b"<items><item/>" + tail)
+        find = partial(find_split_points, str(f), 64, "item", "items")
+
+        assert find() == [(7, 14)]
+        assert _traced_peak(find) < 1 << 20
 
     @pytest.mark.parametrize(
         "content, bad",
