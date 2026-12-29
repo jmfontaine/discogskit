@@ -37,6 +37,8 @@ from discogskit._console import status
 from discogskit.writers import OutputExistsError
 
 if TYPE_CHECKING:
+    from adbc_driver_postgresql.dbapi import Connection
+
     from discogskit.entities import EntityDef
 
 # ------------------------------------------------------------------------------------------------------------------------
@@ -158,6 +160,44 @@ def _flush_group(
     adbc_conn.commit()
     timings["_commit"] = time.perf_counter() - t_commit
     return timings
+
+
+# ------------------------------------------------------------------------------------------------------------------------
+# Client encoding
+#
+# ADBC sends Arrow's UTF-8 bytes as they are, whatever the session's client_encoding: with LATIN1, the server would
+# convert "Björk" from Latin-1 and store "BjÃ¶rk" without an error. So __init__ sets client_encoding in the DSN every
+# connection uses, where it wins over PGCLIENTENCODING, libpq ``options``, PGOPTIONS and role or database defaults, and
+# each write connection is checked once open, since a connection pooler or a login trigger can still change it.
+# ------------------------------------------------------------------------------------------------------------------------
+
+
+def _open_write_connection(dsn: str) -> Connection:
+    """Open an ADBC connection. Raises ``ValueError`` if its session isn't in UTF-8."""
+    import adbc_driver_postgresql.dbapi as adbc_pg
+
+    conn = adbc_pg.connect(dsn)
+    try:
+        with conn.cursor() as cur:
+            # Not current_setting(), which can also spell UTF-8 "UNICODE".
+            cur.execute("SELECT pg_client_encoding()::text")
+            row = cur.fetchone()
+        # Don't hold the query's snapshot until the first write.
+        conn.rollback()
+        encoding = row[0] if row else None
+        if encoding != "UTF8":
+            raise ValueError(
+                f"Can't write to PostgreSQL: a write connection's client_encoding is {encoding}, not UTF8, which "
+                "could corrupt non-ASCII text. discogskit asks for UTF8 when it connects, so something changed it "
+                "afterwards, such as a connection pooler or a login event trigger. Connect to the server directly, or "
+                "stop it from setting client_encoding. Tables this run hasn't loaded yet are unchanged."
+            )
+    except BaseException:
+        # Report the check's error, not a failure to close.
+        with suppress(Exception):
+            conn.close()
+        raise
+    return conn
 
 
 # ------------------------------------------------------------------------------------------------------------------------
@@ -319,6 +359,7 @@ class PostgreSQLWriter:
         self._unlogged = unlogged
         self._write_workers = write_workers
 
+        dsn = make_conninfo(dsn, client_encoding="UTF8")
         self._conn = psycopg.connect(dsn, autocommit=True)
 
         if schema is not None:
@@ -366,9 +407,7 @@ class PostgreSQLWriter:
                     )
 
                 dsn = _dsn_with_schema(dsn, schema)
-                import adbc_driver_postgresql.dbapi as adbc_pg
-
-                check_conn = adbc_pg.connect(dsn)
+                check_conn = _open_write_connection(dsn)
                 try:
                     with check_conn.cursor() as cur:
                         cur.execute("SELECT current_schema()")
@@ -482,8 +521,6 @@ class PostgreSQLWriter:
 
     def setup(self, entity: EntityDef) -> None:
         """Open the ADBC write connections, then drop (with overwrite) and create tables in the current schema."""
-        import adbc_driver_postgresql.dbapi as adbc_pg
-
         # Unqualified CREATE TABLE lands in current_schema(); every check and drop
         # names it explicitly, so a same-named table elsewhere on search_path is
         # never mistaken for ours.
@@ -493,14 +530,14 @@ class PostgreSQLWriter:
         self.check(entity)
 
         # Open the write connections before touching any table, so a connection
-        # that can't open (driver, max_connections) leaves the old tables in place.
+        # that can't open (driver, max_connections) or isn't in UTF-8 leaves the old tables in place.
         # One connection per table group, never more groups than tables.
         self._schemas = entity.schemas
         n = min(self._write_workers, len(entity.table_order))
         conns = []
         try:
             for _ in range(n):
-                conns.append(adbc_pg.connect(self._dsn))
+                conns.append(_open_write_connection(self._dsn))
         except BaseException:
             for conn in conns:
                 # Report the connect error, not a failure to close.

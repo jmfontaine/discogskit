@@ -30,6 +30,14 @@ if TYPE_CHECKING:
     from discogskit.entities import EntityDef
 
 
+def _mock_write_connection() -> MagicMock:
+    """A mock ADBC connection whose session is in UTF-8, as the writer requires."""
+    conn = MagicMock()
+    cursor = conn.cursor.return_value.__enter__.return_value
+    cursor.fetchone.return_value = ("UTF8",)
+    return conn
+
+
 def _load(dsn, entity, ipc_dict, **options):
     from discogskit.writers.postgresql import PostgreSQLWriter
 
@@ -635,10 +643,27 @@ class TestOverwriteSafety:
                 conn.execute(sql.SQL("DROP SCHEMA {schema} CASCADE").format(**names))
                 conn.execute(sql.SQL("DROP ROLE {loader}, {other}").format(**names))
 
+    @pytest.mark.parametrize(
+        "failure, error, message, write_workers",
+        [
+            ("refused", RuntimeError, "too many connections", 2),
+            ("latin1", ValueError, "client_encoding is LATIN1, not UTF8", 1),
+            ("latin1", ValueError, "client_encoding is LATIN1, not UTF8", 2),
+        ],
+        ids=["refused", "latin1-one-worker", "latin1-two-workers"],
+    )
     def test_failed_write_connection_leaves_tables_untouched(
-        self, entity, ipc_dict, schemas, monkeypatch
+        self,
+        entity,
+        ipc_dict,
+        schemas,
+        monkeypatch,
+        failure,
+        error,
+        message,
+        write_workers,
     ):
-        """A write connection that can't open stops setup() before any drop (#108)."""
+        """A write connection that can't open (#108) or isn't in UTF-8 (#322) stops setup() before any drop."""
         import adbc_driver_postgresql.dbapi as adbc_pg
         import psycopg
         from psycopg import sql
@@ -651,19 +676,28 @@ class TestOverwriteSafety:
         real_connect = adbc_pg.connect
         opened = []
 
-        def connect_once(*args, **kwargs):
-            if opened:
+        def last_connect_fails(*args, **kwargs):
+            last = len(opened) == write_workers - 1
+            if last and failure == "refused":
                 raise RuntimeError("too many connections")
-            opened.append(real_connect(*args, **kwargs))
-            return opened[-1]
+            conn = real_connect(*args, **kwargs)
+            opened.append(conn)
+            if last:
+                # What a connection pooler or a login trigger could do.
+                with conn.cursor() as cur:
+                    cur.execute("SET client_encoding TO 'LATIN1'")
+                conn.commit()
+            return conn
 
-        monkeypatch.setattr(adbc_pg, "connect", connect_once)
+        monkeypatch.setattr(adbc_pg, "connect", last_connect_fails)
         app_name = f"discogskit_{uuid.uuid4().hex[:8]}"
         writer = PostgreSQLWriter(
-            f"{dsn}&application_name={app_name}", overwrite=True, write_workers=2
+            f"{dsn}&application_name={app_name}",
+            overwrite=True,
+            write_workers=write_workers,
         )
         try:
-            with pytest.raises(RuntimeError, match="too many connections"):
+            with pytest.raises(error, match=message):
                 writer.setup(entity)
             # Only the writer's own DDL connection is left; a closed backend can
             # take a moment to leave pg_stat_activity.
@@ -691,6 +725,86 @@ class TestOverwriteSafety:
             }
         assert counts["artists"] == (2,)
         assert counts["artist_aliases"] == (1,)
+
+
+@pytest.mark.integration
+class TestClientEncoding:
+    """Text is stored as it is in the dump, whatever client encoding the DSN or environment asks for (#322)."""
+
+    _ARTIST = """\
+<artist>
+  <id>1</id>
+  <name>Björk</name>
+  <data_quality>Correct</data_quality>
+  <urls><url>東京</url><url></url></urls>
+  <aliases><name id="10">Ä</name></aliases>
+</artist>
+"""
+
+    @pytest.mark.parametrize("write_workers", [1, 2])
+    @pytest.mark.parametrize("pg_schema", [True, False], ids=["pg-schema", "dsn"])
+    @pytest.mark.parametrize(
+        "override", ["none", "dsn", "PGCLIENTENCODING", "dsn-options", "PGOPTIONS"]
+    )
+    def test_text_survives_a_conflicting_client_encoding(
+        self, entity, monkeypatch, override, pg_dsn, pg_schema, tmp_path, write_workers
+    ):
+        import psycopg
+        from psycopg import sql
+        from psycopg.conninfo import make_conninfo
+
+        xml = tmp_path / "artists.xml"
+        xml.write_text(self._ARTIST, encoding="utf-8")
+        ipc_dict = parse_file(xml, "artists")
+        utf8_dsn = make_conninfo(pg_dsn, client_encoding="UTF8")
+        # Outside ASCII, so finding the schema depends on the encoding too.
+        schema = f"schéma_{uuid.uuid4().hex[:8]}"
+
+        # Without --pg-schema, only the options name the schema, so losing them
+        # would load into another one.
+        options = [] if pg_schema else [f"-csearch_path={schema}"]
+        params = {}
+        if override in ("dsn-options", "PGOPTIONS"):
+            options.append("-c client_encoding=LATIN1")
+        if override == "dsn":
+            params["client_encoding"] = "LATIN1"
+        if override == "PGOPTIONS":
+            monkeypatch.setenv("PGOPTIONS", " ".join(options))
+        elif options:
+            params["options"] = " ".join(options)
+        if override == "PGCLIENTENCODING":
+            monkeypatch.setenv("PGCLIENTENCODING", "LATIN1")
+
+        with psycopg.connect(utf8_dsn, autocommit=True) as conn:
+            conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        try:
+            _load(
+                make_conninfo(pg_dsn, **params),
+                entity,
+                ipc_dict,
+                schema=schema if pg_schema else None,
+                write_workers=write_workers,
+            )
+            with psycopg.connect(utf8_dsn) as conn:
+                assert conn.info.encoding == "utf-8"
+                artists = conn.execute(
+                    sql.SQL("SELECT name, urls FROM {}").format(
+                        sql.Identifier(schema, "artists")
+                    )
+                ).fetchall()
+                aliases = conn.execute(
+                    sql.SQL("SELECT name FROM {}").format(
+                        sql.Identifier(schema, "artist_aliases")
+                    )
+                ).fetchall()
+        finally:
+            with psycopg.connect(utf8_dsn, autocommit=True) as conn:
+                conn.execute(
+                    sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema))
+                )
+
+        assert artists == [("Björk", ["東京", ""])]
+        assert aliases == [("Ä",)]
 
 
 @pytest.mark.integration
@@ -822,7 +936,7 @@ class TestWriteWorkerCap:
         ddl_conn = MagicMock()
         ddl_conn.execute.return_value.fetchone.return_value = ("public",)
         monkeypatch.setattr(psycopg, "connect", MagicMock(return_value=ddl_conn))
-        adbc_connect = MagicMock()
+        adbc_connect = MagicMock(side_effect=lambda _dsn: _mock_write_connection())
         monkeypatch.setattr(adbc_pg, "connect", adbc_connect)
 
         writer = PostgreSQLWriter(
@@ -866,7 +980,7 @@ class TestCancelRequests:
             time.sleep(0.01)
 
     def test_every_write_connection_is_cancelled_then_closed(self, monkeypatch):
-        conns = MagicMock(), MagicMock()
+        conns = _mock_write_connection(), _mock_write_connection()
         writer = self._writer(monkeypatch, *conns)
         try:
             writer.cancel()
@@ -884,7 +998,7 @@ class TestCancelRequests:
         close() leaves the write connections open rather than free the cancel handle the request still uses.
         """
         release = threading.Event()
-        conn = MagicMock()
+        conn = _mock_write_connection()
         conn.adbc_cancel = MagicMock(side_effect=lambda: release.wait(10))
         writer = self._writer(monkeypatch, conn)
         try:
