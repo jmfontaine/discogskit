@@ -23,13 +23,14 @@ import os
 import shutil
 import sys
 import tempfile
+from contextlib import ExitStack
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from discogskit.writers import OutputExistsError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
 
 class StagedFiles:
@@ -156,45 +157,57 @@ def check_output_dir(output_dir: Path, entity_name: str, *, overwrite: bool) -> 
 _NO_HARD_LINKS = {errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EPERM}
 
 
-def _move(source: Path, target: Path, *, overwrite: bool) -> None:
+def _move(
+    source: Path,
+    target: Path,
+    *,
+    on_created: Callable[[], object] = lambda: None,
+    overwrite: bool,
+) -> None:
     """Move the file ``source`` to ``target``, on the same filesystem.
 
     Without ``overwrite``, raises ``FileExistsError`` if ``target`` exists: the system call that creates it checks, so
-    no file created in the meantime is ever replaced.
+    no file created in the meantime is ever replaced. Calls ``on_created`` as soon as it has created ``target``: if it
+    fails without that call, a file at that path is someone else's.
     """
     if overwrite:
         os.replace(source, target)
+        on_created()
         return
     if sys.platform == "win32":
         os.rename(source, target)  # Fails if target exists, on Windows only.
+        on_created()
         return
     try:
         os.link(source, target)
     except OSError as exc:
         if exc.errno not in _NO_HARD_LINKS:
             raise
-        _copy_new(source, target)
+        _copy_new(source, target, on_created)
+    else:
+        on_created()
     os.unlink(source)
 
 
-def _copy_new(source: Path, target: Path) -> None:
-    """Copy ``source`` to ``target``. Raises ``FileExistsError`` if ``target`` exists.
+def _copy_new(source: Path, target: Path, on_created: Callable[[], object]) -> None:
+    """Copy ``source`` to ``target``, calling ``on_created`` once ``target`` is created. Raises ``FileExistsError`` if
+    ``target`` exists.
 
     A failed copy stays, and the error names it: by then another process may have put its own file at that path, which
     deleting the path would delete.
     """
-    # source first: failing to open it must not leave an empty target.
-    with source.open("rb") as original:
-        copy = target.open("xb")
-        try:
-            # Closing the copy writes its last bytes, so it can fail too.
-            with copy:
-                shutil.copyfileobj(original, copy, 2**20)
-        except OSError as exc:
-            raise OSError(
-                exc.errno,
-                f"{exc.strerror or exc}, which may have left an incomplete copy at {target}",
-            ) from exc
+    copy = None  # Set once target is created. Closing either file can fail too.
+    try:
+        with source.open("rb") as original, target.open("xb") as copy:
+            on_created()
+            shutil.copyfileobj(original, copy, 2**20)
+    except OSError as exc:
+        if copy is None:
+            raise
+        raise OSError(
+            exc.errno,
+            f"{exc.strerror or exc}, which may have left an incomplete copy at {target}",
+        ) from exc
 
 
 def _probe(
@@ -207,20 +220,20 @@ def _probe(
     try:
         fd, name = tempfile.mkstemp(dir=directory, prefix=".discogskit-probe-")
         os.close(fd)
-        probes = [Path(name)]
-        try:
+        probe = Path(name)
+        # Runs every callback, even after one fails.
+        with ExitStack() as cleanup:
+            cleanup.callback(probe.unlink, missing_ok=True)
             if final_dir is not None:
-                probes.append(final_dir / probes[0].name)
-                # The exact call commit() makes, so a cross-filesystem or permission failure shows up here too.
-                try:
-                    _move(*probes, overwrite=overwrite)
-                except FileExistsError:
-                    probes.pop()  # The file already there isn't this probe.
-                    raise
-        finally:
-            # Both paths: a move that fails part-way can leave a file at either.
-            for probe in probes:
-                probe.unlink(missing_ok=True)
+                target = final_dir / probe.name
+                # The call commit() makes, so a cross-filesystem or permission failure shows up here too. The target is
+                # deleted only if the move created it.
+                _move(
+                    probe,
+                    target,
+                    on_created=lambda: cleanup.callback(target.unlink, missing_ok=True),
+                    overwrite=overwrite,
+                )
     except OSError as exc:
         # The error code's own text, not the exception's: the paths there are the probe's, which mean nothing to the
         # user.

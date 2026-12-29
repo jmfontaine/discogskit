@@ -412,25 +412,34 @@ class TestParquetWriter:
         assert pq.read_table(str(staging / "artists.parquet")).num_rows == 2
 
     @uses_hard_links
+    @pytest.mark.parametrize("code", [errno.ENOSPC, errno.EBADF], ids=["copy", "close"])
     def test_failed_probe_copy_leaves_nothing_behind(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entity: EntityDef
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        entity: EntityDef,
+        code: int,
     ) -> None:
-        """check() removes its probe from the entity directory even if copying it there fails, as on a full disk (#320)."""
+        """check() removes its probe from the entity directory even if copying it there, or closing the file copied,
+        fails (#320)."""
         self._refuse_hard_links(monkeypatch)
         entity_dir = tmp_path / "out" / "artists"
         entity_dir.mkdir(parents=True)
 
-        def run_out_of_space(source: BinaryIO, target: BinaryIO, length: int) -> None:
-            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        def fail(source: BinaryIO, target: BinaryIO, length: int) -> None:
+            if code == errno.EBADF:
+                os.close(source.fileno())  # Closing source then fails with EBADF.
+            else:
+                raise OSError(code, os.strerror(code))
 
-        monkeypatch.setattr(shutil, "copyfileobj", run_out_of_space)
+        monkeypatch.setattr(shutil, "copyfileobj", fail)
         writer = ParquetWriter(str(tmp_path / "out"))
         with pytest.raises(OSError) as excinfo:
             writer.check(entity)
         writer.close()
 
         assert str(excinfo.value) == (
-            f"Can't write output files into {entity_dir}: {os.strerror(errno.ENOSPC)}"
+            f"Can't write output files into {entity_dir}: {os.strerror(code)}"
         )
         assert [p.name for p in (tmp_path / "out").iterdir()] == ["artists"]
         assert list(entity_dir.iterdir()) == []
@@ -454,6 +463,72 @@ class TestParquetWriter:
             writer.check(entity)
         writer.close()
 
+        assert [p.read_bytes() for p in entity_dir.iterdir()] == [b"sentinel\0"]
+        assert [p.name for p in (tmp_path / "out").iterdir()] == ["artists"]
+
+    @uses_hard_links
+    @pytest.mark.parametrize("error", [KeyboardInterrupt, MemoryError])
+    def test_interrupted_probe_copy_leaves_nothing_behind(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        entity: EntityDef,
+        error: type[BaseException],
+    ) -> None:
+        """check() removes its probe from the entity directory after errors other than ``OSError`` too (#320)."""
+        self._refuse_hard_links(monkeypatch)
+        entity_dir = tmp_path / "out" / "artists"
+        entity_dir.mkdir(parents=True)
+
+        def fail(source: BinaryIO, target: BinaryIO, length: int) -> None:
+            raise error
+
+        monkeypatch.setattr(shutil, "copyfileobj", fail)
+        writer = ParquetWriter(str(tmp_path / "out"))
+        with pytest.raises(error):
+            writer.check(entity)
+        writer.close()
+
+        assert [p.name for p in (tmp_path / "out").iterdir()] == ["artists"]
+        assert list(entity_dir.iterdir()) == []
+
+    @uses_hard_links
+    @pytest.mark.parametrize(
+        "code, operation, overwrite",
+        [
+            (errno.EEXIST, "link", False),
+            (errno.EIO, "link", False),
+            (errno.EXDEV, "link", False),
+            (errno.EXDEV, "replace", True),
+        ],
+        ids=["link-EEXIST", "link-EIO", "link-EXDEV", "replace-EXDEV"],
+    )
+    def test_file_at_the_probe_path_survives_a_failed_move(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        entity: EntityDef,
+        code: int,
+        operation: str,
+        overwrite: bool,
+    ) -> None:
+        """check() deletes only what it created: a move that failed before creating its target created nothing (#320)."""
+        entity_dir = tmp_path / "out" / "artists"
+        entity_dir.mkdir(parents=True)
+
+        def fail(src: Path, dst: Path) -> None:
+            dst.write_bytes(b"sentinel\0")
+            raise OSError(code, os.strerror(code), str(src))
+
+        monkeypatch.setattr(os, operation, fail)
+        writer = ParquetWriter(str(tmp_path / "out"), overwrite=overwrite)
+        with pytest.raises(OSError) as excinfo:
+            writer.check(entity)
+        writer.close()
+
+        assert str(excinfo.value) == (
+            f"Can't write output files into {entity_dir}: {os.strerror(code)}"
+        )
         assert [p.read_bytes() for p in entity_dir.iterdir()] == [b"sentinel\0"]
         assert [p.name for p in (tmp_path / "out").iterdir()] == ["artists"]
 
@@ -487,6 +562,31 @@ class TestParquetWriter:
         assert pq.read_table(str(entity_dir / root)).num_rows == 2
         (staging,) = [p for p in out.iterdir() if p != entity_dir]
         assert sorted(p.name for p in staging.iterdir()) == sorted([conflict, *rest])
+
+    @uses_hard_links
+    def test_probe_that_cannot_be_unlinked_leaves_the_entity_dir_clean(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """The link made in the entity directory goes even if the probe it was made from can't be removed (#320)."""
+        out = tmp_path / "out"
+        entity_dir = out / "artists"
+        entity_dir.mkdir(parents=True)
+        unlink = os.unlink
+
+        def fail_outside_entity_dir(path: Path) -> None:
+            if Path(path).parent != entity_dir:
+                raise OSError(errno.EIO, os.strerror(errno.EIO), str(path))
+            unlink(path)
+
+        monkeypatch.setattr(os, "unlink", fail_outside_entity_dir)
+        with pytest.raises(OSError) as excinfo:
+            _staging._probe(entity_dir, out, entity_dir, overwrite=False)
+        monkeypatch.undo()
+
+        assert str(excinfo.value) == (
+            f"Can't write output files into {entity_dir}: {os.strerror(errno.EIO)}"
+        )
+        assert list(entity_dir.iterdir()) == []
 
     def test_failed_run_does_not_disturb_concurrent_run(
         self, tmp_path, entity, ipc_dict

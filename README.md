@@ -198,8 +198,10 @@ point, no files appear under their final names and any previous output stays unc
 `--overwrite`. Without `--overwrite`, moving the files into place never replaces one either: if a file with the same
 name appeared during the run, the run leaves it unchanged, stops there and names it. On Linux and macOS, on a
 filesystem without hard links, such as exFAT and some network shares, `convert` without `--overwrite` copies each file
-into place instead of moving it. That takes longer and needs free space for a second copy of the file, and a copy that
-fails or is interrupted can leave an incomplete file in `<output>/<entity>/`; if it fails, the error names the file.
+into place instead of moving it. That takes longer and needs free space for a second copy of the file. An I/O error
+during a copy, such as a full disk, can leave an incomplete file in `<output>/<entity>/`; the error names it, and the
+finished files are kept as described below. Ctrl+C during a copy can also leave an incomplete file there, and deletes
+the finished files not in place yet: run the conversion again with `--overwrite`.
 
 Don't run two conversions of the same entity into the same output directory at once: their files can end up mixed. A
 process killed mid-run can leave an `<entity>.partial-*` directory behind; it's safe to delete. A failed run removes

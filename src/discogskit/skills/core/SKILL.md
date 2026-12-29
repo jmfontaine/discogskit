@@ -170,9 +170,11 @@ tables: re-run the whole load with `--overwrite`.
 `convert` writes into an `<entity>.partial-*` directory and moves the files into place only once all are complete,
 so a run that fails before that leaves earlier output untouched. If the move itself fails, files already moved
 sit next to the older ones, and the error names the `.partial-*` directory that holds the rest: move them by hand,
-or run again with `--overwrite`. A `.partial-*` directory left by a killed run, with no run still writing to it, is
-safe to delete. A failed `convert` removes an output directory it created and left empty, and a `load` that fails
-before its input is checked creates no SQLite file.
+or run again with `--overwrite`. On Linux and macOS, without `--overwrite`, on a filesystem without hard links such as
+exFAT, the files are copied into place instead: Ctrl+C then can leave an incomplete file and deletes the finished files
+not in place yet, so run again with `--overwrite`. A `.partial-*` directory left by a killed run, with no run still
+writing to it, is safe to delete. A failed `convert` removes an output directory it created and left empty, and a `load`
+that fails before its input is checked creates no SQLite file.
 
 ## Reference docs
 
