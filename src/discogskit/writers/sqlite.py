@@ -16,9 +16,11 @@ and restores the journal mode the file had before the load, since WAL mode persi
 existing tables, drops them (with overwrite only) and creates the new ones in one transaction, so without overwrite a
 table another connection just created stays, and a failing drop leaves every table in place.
 
-With foreign keys enforced, SQLite deletes a table's rows before dropping it, which runs the ``ON DELETE`` actions of
-the tables that reference it: ``CASCADE`` deletes a user's own rows without any error. So with ``fk``, ``check()``
-refuses to replace a table that one outside the entity references, whether that one has rows or not.
+With ``fk``, foreign keys are enforced, except while overwrite replaces the entity's tables: a drop would otherwise run
+``ON DELETE`` actions, and some tables that reference each other can't be dropped in any order. ``setup()`` turns
+enforcement back on, and verifies it, before any row is written. SQLite doesn't check existing rows then, so replacing
+a table could leave rows outside the entity referencing records that are gone. So with ``fk``, ``check()`` refuses to
+replace a table that one outside the entity references, whether that one has rows or not.
 
 Connecting creates a missing database file, so the writer connects to a missing one only in ``setup()``, once the
 pipeline has checked its input: a run that fails before that leaves no file behind. Until then, a probe file shows
