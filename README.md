@@ -104,7 +104,7 @@ When discogskit can't tell that it wrote the `.xml`, it doesn't read, replace or
 these messages:
 
 - `<name>.xml exists but wasn't written by discogskit; move or delete it`: there is no marker, as for a `.xml` made with
-  `gunzip -k`.
+  `gunzip -k`, or the file appeared while the run was checking or decompressing the dump.
 - `<name>.xml was replaced or modified after discogskit wrote it; move or delete it`: the marker records another file.
   Copying a kept `.xml` to another disk or restoring it from a backup has the same effect.
 - `<name>.xml can't be confirmed as discogskit's (its marker, <name>.xml.discogskit, is damaged or from an older
@@ -113,7 +113,9 @@ these messages:
 
 In each case, move the `.xml` to another directory or rename it if you want to keep it, or delete it if you don't, then
 run the command again: it decompresses the `.xml.gz` anew. The marker can stay. If the `.xml` is replaced or modified
-while a run uses it, that run leaves it in place when it finishes.
+while a run uses it, that run leaves it in place when it finishes. Still, don't put a file at that path during a run:
+discogskit checks right before it replaces or deletes the `.xml`, but a file that arrives between that check and the
+next step is lost.
 
 In every output format, a value missing from the XML is `NULL` (`null` in JSONL), while a text value that is present but
 empty is an empty string: `<country/>` gives `""`, no `<country>` element gives `NULL`. List columns follow the same

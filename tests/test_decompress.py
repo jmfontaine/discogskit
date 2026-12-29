@@ -1046,6 +1046,29 @@ class TestCachedXml:
         assert decompressed == []
         assert xml_path.read_bytes() == _XML
 
+    def test_xml_replaced_during_refresh_check_survives(self, monkeypatch, tmp_path):
+        """A file renamed in while a stale cache is being checked isn't deleted as that cache."""
+        gz_path = _write_gz(tmp_path / "test.xml.gz")
+        xml_path = tmp_path / "test.xml"
+        _leave_cached_xml(gz_path, xml_path)
+        _write_gz(gz_path, _XML.replace(b"hello", b"newer dump"))
+        users_own = _XML.replace(b"hello", b"other")
+        real_source_identity = decompress._source_identity
+        checks = []
+
+        def replace_during_second_check(path):
+            checks.append(path)
+            if len(checks) == 2:  # the check under the write lock, before the refresh
+                _replace_keeping_size_and_mtime(xml_path, users_own)
+            return real_source_identity(path)
+
+        monkeypatch.setattr(decompress, "_source_identity", replace_during_second_check)
+
+        with pytest.raises(ForeignXmlError, match=r"move or delete it$"):
+            ensure_xml(gz_path, xml_path, workers=1)
+
+        assert xml_path.read_bytes() == users_own
+
     def test_xml_replaced_during_run_survives_cleanup(self, tmp_path):
         gz_path = _write_gz(tmp_path / "test.xml.gz")
         xml_path = tmp_path / "test.xml"

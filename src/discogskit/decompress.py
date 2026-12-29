@@ -326,7 +326,9 @@ def ensure_xml(gz_path: Path, xml_path: Path, workers: int) -> XmlLease:
                 # Another run may have decompressed it while we waited.
                 identity = _xml_identity(xml_path)
                 if not usable(_cache_state(gz_path, marker_path, identity)):
-                    _decompress(gz_path, marker_path, partial_path, xml_path, workers)
+                    _decompress(
+                        gz_path, marker_path, partial_path, xml_path, workers, identity
+                    )
                     decompressed = True
             finally:
                 # Loop to take the read lock and check again: another run can
@@ -338,13 +340,23 @@ def ensure_xml(gz_path: Path, xml_path: Path, workers: int) -> XmlLease:
 
 
 def _decompress(
-    gz_path: Path, marker_path: Path, partial_path: Path, xml_path: Path, workers: int
+    gz_path: Path,
+    marker_path: Path,
+    partial_path: Path,
+    xml_path: Path,
+    workers: int,
+    xml_identity: dict[str, int] | None,
 ) -> None:
     """Decompress into ``partial_path``, then rename it to ``xml_path``.
 
-    Any XML already there is discogskit's (stale) or empty, so it's replaced.
-    Raises ``ForeignXmlError`` if another file appears there meanwhile.
+    The XML ``xml_identity`` was taken from, if any, is discogskit's (stale) or
+    empty, so it's replaced.  Raises ``ForeignXmlError`` if another file is
+    there by now or appears meanwhile.
     """
+    # Classifying it read the marker and the .gz since: time for another file
+    # to take its place.
+    if _xml_identity(xml_path) not in (None, xml_identity):
+        raise ForeignXmlError(xml_path)
     # Remove a stale XML before its marker, and both before writing anything:
     # the new marker must never vouch for the old XML, even after a power loss.
     # Synced even if the XML is already gone: a run that crashed right after
