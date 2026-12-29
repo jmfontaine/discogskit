@@ -106,7 +106,8 @@ these messages:
 - `<name>.xml exists but wasn't written by discogskit; move or delete it`: there is no marker, as for a `.xml` made with
   `gunzip -k`, or the file appeared while the run was checking or decompressing the dump.
 - `<name>.xml was replaced or modified after discogskit wrote it; move or delete it`: the marker records another file.
-  Copying a kept `.xml` to another disk or restoring it from a backup has the same effect.
+  Copying a kept `.xml` to another disk or restoring it from a backup has the same effect. If the filesystem doesn't
+  keep inode numbers stable, this can also happen to a `.xml` nobody replaced.
 - `<name>.xml can't be confirmed as discogskit's (its marker, <name>.xml.discogskit, is damaged or from an older
   version); move or delete it`: older versions recorded only the `.xml.gz` in the marker, so a `.xml` they left behind
   stops the first run after an upgrade.
