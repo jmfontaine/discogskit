@@ -9,6 +9,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -128,8 +129,9 @@ class Gate:
         # Nothing but the fake `gh`, so no call can reach GitHub.
         monkeypatch.setenv("PATH", str(path))
         self.now = 0.0
-        monkeypatch.setattr(check_ci_jobs.time, "monotonic", lambda: self.now)
-        monkeypatch.setattr(check_ci_jobs.time, "sleep", self._sleep)
+        # The script's own `time`, not the module: subprocess sleeps too while it waits for `gh` to exit.
+        clock = SimpleNamespace(monotonic=lambda: self.now, sleep=self._sleep)
+        monkeypatch.setattr(check_ci_jobs, "time", clock)
 
     def _sleep(self, seconds: float) -> None:
         self.now += seconds
