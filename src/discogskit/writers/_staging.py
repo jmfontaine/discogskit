@@ -63,14 +63,14 @@ class _HeldSigint:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        if self._previous is not None:
-            signal.signal(signal.SIGINT, self._previous)
-        # Any other exception, KeyboardInterrupt above all, already ends the run.
-        if exc is None or isinstance(exc, Exception):
-            try:
-                self._deliver()
-            except KeyboardInterrupt:
-                raise KeyboardInterrupt(str(exc or self.outcome)) from exc
+        message = self.outcome if exc is None else str(exc)
+        try:
+            if self._previous is not None:
+                signal.signal(signal.SIGINT, self._previous)
+            self._deliver()
+        except KeyboardInterrupt:
+            # Also one landing as soon as the handler is back: it mustn't replace an error that names the files kept.
+            raise KeyboardInterrupt(message) from exc
 
     def __init__(self) -> None:
         # The file being copied into place, or whose copy was stopped.
@@ -242,7 +242,8 @@ class StagedFiles:
                     finally:
                         held.hold()
                 except KeyboardInterrupt:
-                    if not _finish_move(staged_path, final_path):
+                    # A copy that was stopped is never in place.
+                    if held.copy_target or not _finish_move(staged_path, final_path):
                         raise
                     held.interrupted = True
                 except FileExistsError as exc:
@@ -332,12 +333,16 @@ def _move(
 
 def _finish_move(source: Path, target: Path) -> bool:
     """Whether the ``_move()`` that ``KeyboardInterrupt`` ended had put the file in place; deletes ``source`` then."""
-    if not source.exists():
+    # lstat() throughout: the target may be an older symlink, even a broken one. Any error but a missing file propagates,
+    # so the files are kept.
+    try:
+        staged = source.lstat()
+    except FileNotFoundError:
         return True
-    # lstat() throughout: the target may be an older symlink, even a broken one.
-    if not os.path.lexists(target) or not os.path.samestat(
-        source.lstat(), target.lstat()
-    ):
+    try:
+        if not os.path.samestat(staged, target.lstat()):
+            return False
+    except FileNotFoundError:
         return False
     source.unlink()  # It was linked, but not deleted yet.
     return True

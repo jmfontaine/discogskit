@@ -220,14 +220,17 @@ during a copy, such as a full disk, or Ctrl+C can leave an incomplete file in `<
 it, and the finished files are kept as described below.
 
 Ctrl+C before the first file is in place leaves any previous output unchanged. Once files are being moved, the run
-finishes moving them, which is nearly instant, then stops and says that the output is complete. Only a copy stops at once.
-The message then names the directory with the finished files not in place yet, as when a move fails. Either way, the
-exit code is 130.
+finishes moving them, which is nearly instant, then stops and says that the output is complete. Only a copy stops at
+once. The message then names the directory with the finished files not in place yet, as when a move fails. Either way,
+the exit code is 130. Ctrl+C right as a run stops by itself or from an earlier Ctrl+C can hide the message that names
+the directory: if you see only `Interrupted — cleaning up`, look for an `<entity>.partial-*` directory in the output
+directory. If there is one, it can hold the only complete files: run the conversion again with `--overwrite` before you
+delete it.
 
 Don't run two conversions of the same entity into the same output directory at once: their files can end up mixed. A
-process killed mid-run can leave an `<entity>.partial-*` directory behind; it's safe to delete. A failed run removes
-the output directory (and its parents) if it created them and they're still empty; directories that existed before
-stay.
+process killed mid-run can leave an `<entity>.partial-*` directory behind; it's safe to delete once you have complete
+output. A failed run removes the output directory (and its parents) if it created them and they're still empty;
+directories that existed before stay.
 
 For JSONL, existing output means a `.jsonl`, `.jsonl.gz` or `.jsonl.bz2` file in `<output>/<entity>/`, whichever
 `--compression` the run uses, so a reader globbing `*.jsonl*` doesn't read two runs' files. For the same reason,

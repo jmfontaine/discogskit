@@ -151,7 +151,9 @@ drop, then fails the run: use it to check a new dump after Discogs changes the f
 Errors print `Error: <message>`, or the error's type such as `Error: MemoryError` when it has no message, and exit 1;
 Ctrl+C exits 130. `Interrupted. All <n> files are in <dir>, and the output there is complete` needs no recovery;
 `Interrupted. Moving the output into <dir> stopped after ...` names the `.partial-*` directory with the files not moved
-yet: move them by hand, or run again with `--overwrite`. `Interrupted — cleaning up` means no move was cut short.
+yet: move them by hand, or run again with `--overwrite`. `Interrupted — cleaning up` usually means no move was cut
+short, but Ctrl+C right as a run stops can hide one of the messages above: if there is a `.partial-*` directory, run
+again with `--overwrite` before deleting it.
 
 | Message | Cause and fix |
 |---|---|
@@ -172,15 +174,15 @@ After a failed or interrupted `load`, the tables are incomplete: run it again wi
 `--pg-write-workers` above 1, each table group commits separately, so a failed load can leave part of a chunk in some
 tables: re-run the whole load with `--overwrite`.
 
-`convert` writes into an `<entity>.partial-*` directory and moves the files into place only once all are complete,
-so a run that fails before that leaves earlier output untouched. If the move itself fails, files already moved
-sit next to the older ones, and the error names the `.partial-*` directory that holds the rest: move them by hand,
-or run again with `--overwrite`. After moving the rest of a JSONL `--overwrite` run by hand, also delete the entity's
-table files of the other codecs. On Linux and macOS, without `--overwrite`, on a filesystem without hard links such as
-exFAT, the files are copied into place instead, and a copy that fails or that Ctrl+C stops can leave an incomplete
-file, which the message names. A `.partial-*` directory left by a killed run, with no run still writing to it, is safe
-to delete. A failed `convert` removes an output directory it created and left empty, and a `load` that fails before its
-input is checked creates no SQLite file.
+`convert` writes into an `<entity>.partial-*` directory and moves the files into place only once all are complete, so a
+run that fails before that leaves earlier output untouched. If the move itself fails, files already moved sit next to
+the older ones, and the error names the `.partial-*` directory that holds the rest: move them by hand, or run again with
+`--overwrite`. After moving the rest of a JSONL `--overwrite` run by hand, also delete the entity's table files of the
+other codecs. On Linux and macOS, without `--overwrite`, on a filesystem without hard links such as exFAT, the files are
+copied into place instead, and a copy that fails or that Ctrl+C stops can leave an incomplete file, which the message
+names. A `.partial-*` directory left by a killed run, with no run still writing to it, is safe to delete once the output
+is complete. A failed `convert` removes an output directory it created and left empty, and a `load` that fails before
+its input is checked creates no SQLite file.
 
 ## Reference docs
 

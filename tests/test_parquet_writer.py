@@ -243,6 +243,33 @@ class TestParquetWriter:
 
         assert not out.exists()
 
+    def test_commit_interrupted_as_it_fails_still_names_the_kept_files(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Ctrl+C landing as soon as its handler is back doesn't replace the message, nor touch another run's file."""
+        staged = StagedFiles(tmp_path, "artists", ["a", "b"], overwrite=False)
+        for name in staged.filenames:
+            staged.path(name).write_bytes(b"new")
+        staged.final_dir.mkdir()
+        (staged.final_dir / "b").write_bytes(b"theirs")
+        set_handler = signal.signal
+        handler = signal.getsignal(signal.SIGINT)
+
+        def interrupted_set_handler(signum: int, wanted: signal.Handlers) -> object:
+            previous = set_handler(signum, wanted)
+            if wanted is handler:
+                signal.raise_signal(signal.SIGINT)
+            return previous
+
+        monkeypatch.setattr(signal, "signal", interrupted_set_handler)
+        with pytest.raises(KeyboardInterrupt, match=re.escape(str(staged.staging_dir))):
+            staged.commit()
+        staged.discard()
+
+        assert (staged.final_dir / "a").read_bytes() == b"new"
+        assert (staged.final_dir / "b").read_bytes() == b"theirs"
+        assert staged.path("b").read_bytes() == b"new"
+
     @pytest.mark.parametrize("ignored", [False, True], ids=["handled", "ignored"])
     def test_commit_respects_the_callers_sigint_handling(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ignored: bool
