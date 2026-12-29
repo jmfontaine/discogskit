@@ -68,11 +68,14 @@ _NOT_NAME_CHAR = re.compile(
 _REMAP_BYTES = 256 * 1024 * 1024
 
 
-# Every "<" between two records: comments, CDATA sections and processing instructions, matched whole so that nothing
-# inside them counts as a tag, then an end tag's name, a start tag's name, or, for anything else, ``bad``. An XML
+# Every "<" between two records: comments and processing instructions, matched whole so that nothing inside them counts
+# as a tag, then an end tag's name, a start tag's name, or, for anything else, ``bad``. One cut short swallows the
+# document after it up to that document's own "-->" or "?>", so a comment with another "--" in it is ``bad_comment``,
+# and a processing instruction needs a name. A CDATA section can do the same, and may only hold whitespace here. An XML
 # declaration isn't a processing instruction: it starts another document.
 _GAP_MARKUP = re.compile(
-    rb"<(?:!--(?s:.*?)-->|!\[CDATA\[(?s:.*?)\]\]>|\?(?![xX][mM][lL][\s?])(?s:.*?)\?>"
+    rb"<(?:!--(?s:.*?)--(?:>|(?P<bad_comment>))|!\[CDATA\[" + _XML_WS + rb"*\]\]>"
+    rb"|\?(?![xX][mM][lL][\s?])(?P<pi>[^\s<>?]+)(?:\s(?s:.*?))?\?>"
     rb"|/(?P<end>[^\s<>/]+)\s*>|(?P<start>[^\s<>/!?]+)|(?P<bad>))"
 )
 
@@ -82,9 +85,10 @@ _ATTR = re.compile(rb"\s+[^\s=/<>\"']+\s*=\s*(?:\"[^<\"]*\"|'[^<']*')")
 _TAG_END = re.compile(rb"\s*(?P<empty>/)?>")
 
 # How deep stray elements may nest between two records, and how long their names may be, before the scan rejects them
-# itself instead of leaving them to the workers. This bounds the memory it takes to match their tags.
+# itself instead of leaving them to the workers. This bounds the memory it takes to match their tags. A processing
+# instruction's name isn't checked when it's longer.
 _MAX_STRAY_DEPTH = 256
-_MAX_STRAY_NAME = 1024
+_MAX_NAME = 1024
 
 
 def _compile_pattern(tag: bytes) -> re.Pattern[bytes]:
@@ -135,11 +139,16 @@ def _find_misplaced_markup(
     """Return the offset of the first markup in ``[start, end)``, the gap between two records, that may end the
     container or start another document, or None.
 
-    That is any markup but comments, processing instructions, CDATA sections and complete stray elements: a ``<``
-    that starts none of them (a DOCTYPE or an XML declaration included), an end tag that doesn't match the last open
-    start tag, a ``<container>`` outside any stray element, and a start tag that isn't shaped like one or is still open
-    at the next record, as a broken closing tag can look like. The workers reject what is left, such as text, complete
-    stray elements and what only they check: characters in text, attribute names and duplicates, entity references.
+    That is any markup but comments, processing instructions, blank CDATA sections and complete stray elements: a
+    ``<`` that starts none of them (a DOCTYPE or an XML declaration included), an end tag that doesn't match the last
+    open start tag, a ``<container>`` outside any stray element, and a start tag that isn't shaped like one or is still
+    open at the next record, as a broken closing tag can look like. The workers reject what is left, such as text,
+    complete stray elements and what only they check: characters in text and comments, attribute names and duplicates,
+    entity references.
+
+    Some documents cut short still hide the next one's start. A processing instruction cut after its name and a space
+    runs to the next "?>", and a comment runs to the next "-->", which may be in an attribute value: both can then be
+    well-formed. The workers reject what follows if it isn't, such as the rest of that attribute.
     """
     # Where each open stray element's tag starts, and its name.
     open_elements: list[tuple[int, bytes]] = []
@@ -149,14 +158,23 @@ def _find_misplaced_markup(
             continue
         pos = match.start()
         name_start, name_end = match.span(kind)
-        if kind == "bad" or name_end - name_start > _MAX_STRAY_NAME:
+        if kind in ("bad", "bad_comment"):
+            return pos
+        if name_end - name_start > _MAX_NAME:
+            if kind == "pi":
+                # Valid in XML, so left to the workers like the rest of a processing instruction.
+                continue
             return pos
         name = mm[name_start:name_end]
         if kind == "end":
             if not open_elements or open_elements.pop()[1] != name:
                 return pos
             continue
-        if not _is_name(name) or (name == container and not open_elements):
+        if not _is_name(name):
+            return pos
+        if kind == "pi":
+            continue
+        if name == container and not open_elements:
             return pos
         while attr := _ATTR.match(mm, name_end, end):
             name_end = attr.end()

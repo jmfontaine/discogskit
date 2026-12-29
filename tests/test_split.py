@@ -824,7 +824,7 @@ class TestSplitFinderStrictValidation:
             (b"", b"<items>"),
             (b"", b"<items a>"),
             (b"\n<!-- </items> --><?p </items>?>\n", b"</items>"),
-            (b"text<![CDATA[</items>]]>", b"</items>"),
+            (b"text<![CDATA[ ]]>", b"</items>"),
             (b"<a b='>' c=\"'\"><a></a><c d='>'/></a>", b"</wrong>"),
             (b"<a><items></items>", b"</items>"),
             (b"<a>", b"</wrong>"),
@@ -839,6 +839,10 @@ class TestSplitFinderStrictValidation:
             (b"", b"<a\xff/>"),
             (b"", b"<a b/>"),
             (b"<?xml-stylesheet x?>", b"<?xml version='1.0'?>"),
+            (b"<!-- c -->", b"<!--cut<items><item/><!-- c -->"),
+            (b"<?p x?>", b"<?cut<items><item/><?p x?>"),
+            (b"", b"<?1 x?>"),
+            (b"", b"<![CDATA[cut<items><item/><![CDATA[x]]>"),
         ],
         ids=[
             "closer",
@@ -868,6 +872,10 @@ class TestSplitFinderStrictValidation:
             "invalid-utf8-name",
             "bad-attribute",
             "xml-declaration",
+            "cut-comment",
+            "cut-pi",
+            "bad-pi-name",
+            "cut-cdata",
         ],
     )
     @pytest.mark.parametrize(
@@ -902,9 +910,20 @@ class TestSplitFinderStrictValidation:
             b"text",
             b"<other/>",
             b"<other a='>' b=\"/>'\">x<items></items><items/><other></other ></other>",
-            b"<![CDATA[</items>]]>",
+            b"<![CDATA[ \n]]>",
+            b"<!----><?p?><?p ?>",
+            b"<?" + b"p" * 2000 + b" x?>",
         ],
-        ids=["whitespace", "comment-and-pi", "text", "empty", "nested", "cdata"],
+        ids=[
+            "whitespace",
+            "comment-and-pi",
+            "text",
+            "empty",
+            "nested",
+            "blank-cdata",
+            "empty-comment-and-pis",
+            "long-pi-name",
+        ],
     )
     def test_other_content_between_records_is_left_to_the_workers(
         self, tmp_path, find_splits, between

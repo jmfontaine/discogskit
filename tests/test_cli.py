@@ -1271,10 +1271,15 @@ class TestMalformedXmlAfterTheLastRecord:
             *(
                 (
                     closer,
-                    b"<artists><artist><id>8</id></artist></artists>",
+                    b"<artists><artist><id>8</id></artist><!-- c --><artist/></artists>",
                     "Unexpected markup at byte 36, before the <artist> record at byte ",
                 )
-                for closer in (b"</artists>", b"</wrong>", b"</artists\xff>")
+                for closer in (
+                    b"</artists>",
+                    b"</wrong>",
+                    b"</artists\xff>",
+                    b"<!-- cut",
+                )
             ),
         ],
         ids=[
@@ -1282,6 +1287,7 @@ class TestMalformedXmlAfterTheLastRecord:
             "second-document",
             "second-document-after-wrong-closer",
             "second-document-after-invalid-utf8-closer",
+            "second-document-after-cut-comment",
         ],
     )
     @pytest.mark.parametrize("strict", [True, False])
