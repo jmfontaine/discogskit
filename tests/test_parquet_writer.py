@@ -6,7 +6,7 @@ import errno
 import os
 import re
 import shutil
-import sys
+import signal
 import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO
@@ -22,16 +22,14 @@ from tests.conftest import (
     fail_after_first_move,
     ipc_to_record_batches,
     needs_permissions,
+    refuse_hard_links,
+    uses_hard_links,
 )
 
 if TYPE_CHECKING:
     import pyarrow as pa
 
     from discogskit.entities import EntityDef
-
-uses_hard_links = pytest.mark.skipif(
-    sys.platform == "win32", reason="Windows renames files into place instead"
-)
 
 
 class TestParquetWriter:
@@ -245,6 +243,37 @@ class TestParquetWriter:
 
         assert not out.exists()
 
+    @pytest.mark.parametrize("ignored", [False, True], ids=["handled", "ignored"])
+    def test_commit_respects_the_callers_sigint_handling(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ignored: bool
+    ) -> None:
+        """A handler that doesn't raise gets the Ctrl+C once the files are in place; an ignored one stays ignored."""
+        staged = StagedFiles(tmp_path, "artists", ["a", "b", "c"], overwrite=True)
+        for name in staged.filenames:
+            staged.path(name).write_bytes(b"new")
+        move = _staging._move
+
+        def interrupted_move(source: Path, target: Path, *, overwrite: bool) -> None:
+            move(source, target, overwrite=overwrite)
+            if target.name == "b":
+                signal.raise_signal(signal.SIGINT)
+
+        monkeypatch.setattr(_staging, "_move", interrupted_move)
+        seen: list[list[str]] = []
+
+        def handler(signum: int, frame: object) -> None:
+            seen.append(sorted(p.name for p in staged.final_dir.iterdir()))
+
+        wanted = signal.SIG_IGN if ignored else handler
+        previous = signal.signal(signal.SIGINT, wanted)
+        try:
+            assert staged.commit() == 9
+            assert signal.getsignal(signal.SIGINT) == wanted
+        finally:
+            signal.signal(signal.SIGINT, previous)
+
+        assert seen == ([] if ignored else [["a", "b", "c"]])
+
     def test_failed_staging_setup_removes_the_dirs_it_created(
         self, monkeypatch, tmp_path, entity
     ):
@@ -344,15 +373,6 @@ class TestParquetWriter:
         (staging,) = out.iterdir()
         assert staging.name.startswith("artists.partial-")
 
-    @staticmethod
-    def _refuse_hard_links(monkeypatch: pytest.MonkeyPatch) -> None:
-        """Make ``os.link`` fail as it does on a filesystem without hard links."""
-
-        def refuse(src: Path, dst: Path) -> None:
-            raise OSError(errno.EPERM, os.strerror(errno.EPERM), str(src))
-
-        monkeypatch.setattr(os, "link", refuse)
-
     def test_dangling_symlink_at_a_destination_path_survives(
         self, tmp_path: Path
     ) -> None:
@@ -379,7 +399,7 @@ class TestParquetWriter:
         ipc_dict: dict[str, pa.Buffer],
     ) -> None:
         """On a filesystem without hard links, a file that replaced the copy before it failed survives (#320)."""
-        self._refuse_hard_links(monkeypatch)
+        refuse_hard_links(monkeypatch)
         out = tmp_path / "out"
         published = out / "artists" / "artists.parquet"
         writer = ParquetWriter(str(out))
@@ -422,7 +442,7 @@ class TestParquetWriter:
     ) -> None:
         """check() removes its probe from the entity directory even if copying it there, or closing the file copied,
         fails (#320)."""
-        self._refuse_hard_links(monkeypatch)
+        refuse_hard_links(monkeypatch)
         entity_dir = tmp_path / "out" / "artists"
         entity_dir.mkdir(parents=True)
 
@@ -476,7 +496,7 @@ class TestParquetWriter:
         error: type[BaseException],
     ) -> None:
         """check() removes its probe from the entity directory after errors other than ``OSError`` too (#320)."""
-        self._refuse_hard_links(monkeypatch)
+        refuse_hard_links(monkeypatch)
         entity_dir = tmp_path / "out" / "artists"
         entity_dir.mkdir(parents=True)
 
@@ -541,7 +561,7 @@ class TestParquetWriter:
         ipc_dict: dict[str, pa.Buffer],
     ) -> None:
         """Files are copied into place, still without replacing one that appeared after staging (#320)."""
-        self._refuse_hard_links(monkeypatch)
+        refuse_hard_links(monkeypatch)
         out = tmp_path / "out"
         entity_dir = out / "artists"
         entity_dir.mkdir(parents=True)

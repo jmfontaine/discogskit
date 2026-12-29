@@ -224,8 +224,14 @@ def _run_jobs(
                 verb=verb,
                 verbose=verbose,
             )
-    except KeyboardInterrupt:
-        current().print("\n  [yellow]Interrupted — cleaning up …[/]")
+    except KeyboardInterrupt as exc:
+        # One raised while the output files were moved into place says what is on disk.
+        message = str(exc)
+        if message:
+            current().print()
+            print_text(Text.assemble("  ", (f"Interrupted. {message}", "yellow")))
+        else:
+            current().print("\n  [yellow]Interrupted — cleaning up …[/]")
         raise typer.Exit(130) from None
     # Top-level error boundary: any failure becomes a one-line error and exit 1,
     # named by its type when it has no message (e.g. MemoryError).

@@ -58,7 +58,9 @@ class Writer(Protocol):
     def finalize(self, entity: EntityDef) -> None:
         """Post-load work (build indexes for DB, close files, etc.).
 
-        File writers raise ``OutputExistsError`` if overwrite is off and a file appeared where one of theirs goes.
+        File writers raise ``OutputExistsError`` if overwrite is off and a file appeared where one of theirs goes. On
+        Ctrl+C once they started moving files into place, their ``KeyboardInterrupt`` has a message: the output is
+        complete, or which directory holds the files not moved yet.
         """
         ...
 

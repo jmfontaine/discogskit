@@ -66,7 +66,8 @@ class _FileWriter(ABC):
                 )
 
     def close(self) -> None:
-        """Release file handles; output not committed by ``finalize()`` is deleted, unless a failed commit kept it."""
+        """Release file handles; output not committed by ``finalize()`` is deleted, unless a failed or interrupted commit
+        kept it."""
         # The files are discarded below, so a failing flush or footer write doesn't matter and must not replace the
         # error that aborted the run.
         self._close_handles(ignore_errors=True)
@@ -78,11 +79,10 @@ class _FileWriter(ABC):
         assert self._staged is not None, "finalize() called before setup()"
         n_files = len(self._staged.filenames)
         self._close_handles(ignore_errors=False)
-        total_bytes = self._staged.commit()
-        entity_dir = self._staged.final_dir
+        # Every file but these stays, whatever its name.
+        obsolete = self._other_ext_names(entity) if self._overwrite else []
+        total_bytes = self._staged.commit(obsolete)
         self._staged = None
-        if self._overwrite:
-            self._remove_other_exts(entity_dir, entity)
         total_mib = total_bytes / 2**20
         status("Output", f"{n_files} files, {total_mib:,.1f} MiB total")
 
@@ -100,23 +100,14 @@ class _FileWriter(ABC):
         """Close the per-table handles, in the order their formats need, and forget them. With ``ignore_errors``, close
         every one whatever fails; otherwise the first failure propagates."""
 
-    def _remove_other_exts(self, entity_dir: Path, entity: EntityDef) -> None:
-        """Delete ``entity``'s table files in ``entity_dir`` whose extension isn't ``_ext``.
-
-        Only names made of a table name and one of ``_output_exts``: every other file stays.
-        """
-        for other in self._output_exts:
-            if other == self._ext:
-                continue
-            for table_name in entity.table_order:
-                path = entity_dir / f"{table_name}{other}"
-                try:
-                    path.unlink(missing_ok=True)
-                except OSError as exc:
-                    raise OSError(
-                        f"The new output is in {entity_dir}, but removing {path.name}, earlier output in another "
-                        f"compression, failed: {exc.strerror or exc}. Delete it before reading the directory."
-                    ) from exc
+    def _other_ext_names(self, entity: EntityDef) -> list[str]:
+        """The names ``entity``'s table files have in this format's extensions other than ``_ext``."""
+        return [
+            f"{table_name}{other}"
+            for other in self._output_exts
+            if other != self._ext
+            for table_name in entity.table_order
+        ]
 
     def _stage(self, entity: EntityDef) -> StagedFiles:
         """Check again that no output exists, then stage a file per table: output can appear after the caller's own

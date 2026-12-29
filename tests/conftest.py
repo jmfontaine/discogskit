@@ -117,6 +117,20 @@ needs_permissions = pytest.mark.skipif(
 )
 
 
+uses_hard_links = pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows renames files into place instead"
+)
+
+
+def refuse_hard_links(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make ``os.link`` fail as it does on a filesystem without hard links."""
+
+    def refuse(src: Path, dst: Path) -> None:
+        raise OSError(errno.EPERM, os.strerror(errno.EPERM), str(src))
+
+    monkeypatch.setattr(os, "link", refuse)
+
+
 def require_or_skip(reason: str, env: str = "DISCOGSKIT_REQUIRE_DOCKER") -> NoReturn:
     """Skip the test, or fail it when ``env`` is ``1``, as CI sets it where the test must run."""
     if os.environ.get(env) == "1":

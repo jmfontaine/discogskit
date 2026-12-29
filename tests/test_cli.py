@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import gzip
 import json
+import os
 import random
 import re
+import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -13,10 +16,11 @@ import time
 from collections.abc import Callable
 from importlib.metadata import version
 from pathlib import Path
-from typing import ClassVar
+from typing import BinaryIO, ClassVar
 from unittest.mock import MagicMock, patch
 
 import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from typer.testing import CliRunner, Result
 
@@ -26,7 +30,7 @@ from discogskit.decompress import DecompressError
 from discogskit.entities import ENTITIES
 from discogskit.entities._def import ChunkArgs, EntityDef
 from discogskit.entities._worker import extract_chunk_to_ipc
-from discogskit.writers import OutputExistsError
+from discogskit.writers import OutputExistsError, _staging
 from discogskit.writers.jsonl import JSONLWriter
 from discogskit.writers.parquet import ParquetWriter
 from tests.conftest import (
@@ -34,8 +38,11 @@ from tests.conftest import (
     LABELS_XML,
     UNICODE_ARTISTS_ROWS,
     UNICODE_ARTISTS_XML,
+    fail_after_first_move,
     needs_permissions,
+    refuse_hard_links,
     unstyle,
+    uses_hard_links,
     write_dump,
 )
 
@@ -631,6 +638,349 @@ class TestOutputAppearingDuringTheRun:
             f"Error: Output file {entity_dir / conflict} already exists: it appeared during the run and was left "
             f"unchanged. 1 of {len(rest) + 2} files were moved into {entity_dir}; the completed files not moved yet "
             f"are in {staging}. Move them by hand, or run again with --overwrite.\n"
+        ) in output
+
+
+class TestInterruptedPublication:
+    """Ctrl+C while the files are moved into place leaves complete output, or keeps and names the rest (#327)."""
+
+    # Shares no id with ARTISTS_XML, so a mix of the two runs shows.
+    _NEW_XML = """\
+<artist><id>3</id><name>B</name><aliases><name id="21">C</name></aliases></artist>
+<artist><id>4</id><name>D</name></artist>
+"""
+
+    # The options of the earlier run, those of the interrupted one, and the new files' extension.
+    _RUNS = pytest.mark.parametrize(
+        ("before", "after", "ext"),
+        [
+            (["-f", "jsonl"], ["-f", "jsonl"], ".jsonl"),
+            (
+                ["-f", "jsonl"],
+                ["-f", "jsonl", "--compression", "gzip"],
+                ".jsonl.gz",
+            ),
+            (["-f", "parquet"], ["-f", "parquet"], ".parquet"),
+        ],
+        ids=["jsonl", "jsonl-codec-change", "parquet"],
+    )
+
+    _TABLES = ENTITIES["artists"].table_order
+
+    @staticmethod
+    def _convert(tmp_path: Path, xml: str, *args: str) -> Result:
+        gz = _dump_gz(tmp_path, "artists", xml)
+        out = str(tmp_path / "out")
+        options = ["--output", out, "--parse-workers", "1", "--no-progress"]
+        return runner.invoke(app, ["convert", str(gz), *options, *args])
+
+    @staticmethod
+    def _ids(path: Path, column: str) -> list[int]:
+        if path.suffix == ".parquet":
+            return pq.read_table(str(path)).column(column).to_pylist()
+        data = path.read_bytes()
+        if path.suffix == ".gz":
+            data = gzip.decompress(data)
+        return [json.loads(line)[column] for line in data.splitlines()]
+
+    @staticmethod
+    def _interrupt_after_moves(
+        monkeypatch: pytest.MonkeyPatch, interrupt: Callable[[], object]
+    ) -> None:
+        """Call ``interrupt`` right after each file moved into place, before the commit can count it."""
+        move = _staging._move
+
+        def interrupted_move(
+            source: Path,
+            target: Path,
+            *,
+            overwrite: bool,
+            **probe: Callable[[], object],
+        ) -> None:
+            move(source, target, overwrite=overwrite, **probe)
+            # Only the probes before the run pass on_created.
+            if not probe:
+                interrupt()
+
+        monkeypatch.setattr(_staging, "_move", interrupted_move)
+
+    def _overwrite(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        before: list[str],
+        after: list[str],
+        interrupt: Callable[[pytest.MonkeyPatch], None],
+    ) -> str:
+        """Convert ``ARTISTS_XML``, then ``_NEW_XML`` over it with ``interrupt`` set up. Returns the output, once
+        checked for exit code 130."""
+        first = self._convert(tmp_path, ARTISTS_XML, *before)
+        assert first.exit_code == 0, unstyle(first.output)
+        _widen_console(monkeypatch)
+        interrupt(monkeypatch)
+        handler = signal.getsignal(signal.SIGINT)
+        result = self._convert(tmp_path, self._NEW_XML, *after, "--overwrite")
+        output = unstyle(result.output)
+        assert result.exit_code == 130, output
+        assert signal.getsignal(signal.SIGINT) is handler
+        return output
+
+    @_RUNS
+    @pytest.mark.parametrize("held", [False, True], ids=["raised", "signal"])
+    def test_ctrl_c_after_a_move_completes_the_output(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        before: list[str],
+        after: list[str],
+        ext: str,
+        held: bool,
+    ) -> None:
+        """The move that Ctrl+C lands in counts as done once the file is in place."""
+
+        def interrupt() -> None:
+            if not held:
+                raise KeyboardInterrupt
+            signal.raise_signal(signal.SIGINT)
+
+        output = self._overwrite(
+            monkeypatch,
+            tmp_path,
+            before,
+            after,
+            lambda patcher: self._interrupt_after_moves(patcher, interrupt),
+        )
+
+        entity_dir = tmp_path / "out" / "artists"
+        assert list((tmp_path / "out").iterdir()) == [entity_dir]
+        assert {p.name for p in entity_dir.iterdir()} == {
+            f"{table}{ext}" for table in self._TABLES
+        }
+        assert self._ids(entity_dir / f"artists{ext}", "id") == [3, 4]
+        aliases = entity_dir / f"artist_aliases{ext}"
+        assert self._ids(aliases, "artist_id") == [3]
+        assert self._ids(aliases, "alias_id") == [21]
+        assert (
+            f"Interrupted. All {len(self._TABLES)} files are in {entity_dir}, and the output there is complete.\n"
+        ) in output
+
+    def test_ctrl_c_before_a_failed_move_names_the_rest(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """A move that fails after Ctrl+C was held back still exits 130, and its message isn't lost."""
+        fail_after_first_move(monkeypatch)
+        self._interrupt_after_moves(
+            monkeypatch, lambda: signal.raise_signal(signal.SIGINT)
+        )
+        _widen_console(monkeypatch)
+        result = self._convert(tmp_path, ARTISTS_XML, "-f", "parquet")
+
+        output = unstyle(result.output)
+        assert result.exit_code == 130, output
+        entity_dir = tmp_path / "out" / "artists"
+        (staging,) = [p for p in (tmp_path / "out").iterdir() if p != entity_dir]
+        assert len(list(staging.iterdir())) == len(self._TABLES) - 1
+        assert f"Interrupted. Moving the output into {entity_dir} failed after 1" in (
+            output
+        )
+        assert f"not moved yet are in {staging}." in output
+
+    @pytest.mark.parametrize("existing", [False, True])
+    @pytest.mark.parametrize("during", ["mkdir", "move"])
+    def test_ctrl_c_before_the_first_move_changes_nothing(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        during: str,
+        existing: bool,
+    ) -> None:
+        out = tmp_path / "out"
+        if existing:
+            first = self._convert(tmp_path, ARTISTS_XML, "-f", "parquet")
+            assert first.exit_code == 0, unstyle(first.output)
+        before = {p: p.read_bytes() for p in out.rglob("*") if p.is_file()}
+        mkdir = Path.mkdir
+        move = _staging._move
+
+        def interrupted_mkdir(path: Path, mode: int = 0o777, **kwargs: bool) -> None:
+            if path == out / "artists" and during == "mkdir":
+                signal.raise_signal(signal.SIGINT)
+            mkdir(path, mode, **kwargs)
+
+        def interrupted_move(
+            source: Path,
+            target: Path,
+            *,
+            overwrite: bool,
+            **probe: Callable[[], object],
+        ) -> None:
+            if not probe and during == "move":
+                signal.raise_signal(signal.SIGINT)
+            move(source, target, overwrite=overwrite, **probe)
+
+        monkeypatch.setattr(Path, "mkdir", interrupted_mkdir)
+        monkeypatch.setattr(_staging, "_move", interrupted_move)
+        result = self._convert(tmp_path, self._NEW_XML, "-f", "parquet", "--overwrite")
+
+        assert result.exit_code == 130, unstyle(result.output)
+        assert "Interrupted — cleaning up" in unstyle(result.output)
+        assert {p: p.read_bytes() for p in out.rglob("*") if p.is_file()} == before
+        assert out.exists() == existing
+        if existing:
+            assert [p.name for p in out.iterdir()] == ["artists"]
+
+    @uses_hard_links
+    def test_ctrl_c_between_copies_starts_no_other(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        refuse_hard_links(monkeypatch)
+        self._interrupt_after_moves(
+            monkeypatch, lambda: signal.raise_signal(signal.SIGINT)
+        )
+        _widen_console(monkeypatch)
+        result = self._convert(tmp_path, ARTISTS_XML, "-f", "parquet")
+
+        output = unstyle(result.output)
+        assert result.exit_code == 130, output
+        entity_dir = tmp_path / "out" / "artists"
+        assert [p.name for p in entity_dir.iterdir()] == ["artists.parquet"]
+        assert f"stopped after 1 of {len(self._TABLES)} files. The completed" in output
+
+    @uses_hard_links
+    def test_ctrl_c_between_link_and_unlink_completes_the_output(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """Without --overwrite, a move links the file into place, then deletes the staged one."""
+        link = os.link
+        probe = tmp_path / "probe"
+        probe.touch()
+        try:
+            link(probe, tmp_path / "linked")
+        except OSError as exc:
+            pytest.skip(f"needs hard links: {exc}")
+
+        def interrupted_link(source: Path, target: Path) -> None:
+            link(source, target)
+            signal.raise_signal(signal.SIGINT)
+
+        monkeypatch.setattr(os, "link", interrupted_link)
+        _widen_console(monkeypatch)
+        result = self._convert(tmp_path, ARTISTS_XML, "-f", "parquet")
+
+        output = unstyle(result.output)
+        assert result.exit_code == 130, output
+        entity_dir = tmp_path / "out" / "artists"
+        assert list((tmp_path / "out").iterdir()) == [entity_dir]
+        assert {p.name for p in entity_dir.iterdir()} == {
+            f"{table}.parquet" for table in self._TABLES
+        }
+        assert f"files are in {entity_dir}, and the output there is complete." in output
+
+    @uses_hard_links
+    @pytest.mark.parametrize("copied", [0, 1])
+    @pytest.mark.parametrize("close_fails", [False, True])
+    def test_ctrl_c_stops_a_copy_and_names_it(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        close_fails: bool,
+        copied: int,
+    ) -> None:
+        """Without hard links, Ctrl+C doesn't wait for a copy, which can take minutes. Closing the copy can then fail,
+        as on a full disk."""
+        refuse_hard_links(monkeypatch)
+        copy = shutil.copyfileobj
+        copies: list[object] = []
+
+        def interrupted_copy(source: BinaryIO, target: BinaryIO, length: int) -> None:
+            if len(copies) == copied:
+                target.write(source.read(10))
+                if close_fails:
+                    os.close(target.fileno())
+                signal.raise_signal(signal.SIGINT)
+                raise AssertionError("Ctrl+C didn't stop the copy")
+            copies.append(target)
+            copy(source, target, length)
+
+        monkeypatch.setattr(shutil, "copyfileobj", interrupted_copy)
+        _widen_console(monkeypatch)
+        result = self._convert(tmp_path, ARTISTS_XML, "-f", "parquet")
+
+        output = unstyle(result.output)
+        assert result.exit_code == 130, output
+        entity_dir = tmp_path / "out" / "artists"
+        (staging,) = [p for p in (tmp_path / "out").iterdir() if p != entity_dir]
+        names = [f"{table}.parquet" for table in self._TABLES]
+        assert {p.name for p in staging.iterdir()} == set(names[copied:])
+        assert {p.name for p in entity_dir.iterdir()} == set(names[: copied + 1])
+        assert pq.read_table(str(staging / names[copied])).num_rows
+        assert "Interrupted. " in output
+        assert f"after {copied} of {len(names)} files" in output
+        assert f"incomplete copy at {entity_dir / names[copied]}. " in output
+        assert f"The completed files not moved yet are in {staging}." in output
+
+    def test_ctrl_c_while_removing_other_codecs_removes_them_all(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        def interrupt(patcher: pytest.MonkeyPatch) -> None:
+            unlink = Path.unlink
+
+            def interrupted_unlink(path: Path, missing_ok: bool = False) -> None:
+                unlink(path, missing_ok=missing_ok)
+                if path.name == "artists.jsonl":
+                    signal.raise_signal(signal.SIGINT)
+
+            patcher.setattr(Path, "unlink", interrupted_unlink)
+
+        jsonl = ["-f", "jsonl"]
+        gzipped = [*jsonl, "--compression", "gzip"]
+        output = self._overwrite(monkeypatch, tmp_path, jsonl, gzipped, interrupt)
+
+        assert {p.name for p in (tmp_path / "out" / "artists").iterdir()} == {
+            f"{table}.jsonl.gz" for table in self._TABLES
+        }
+        assert "the output there is complete" in output
+
+    @_RUNS
+    def test_interrupted_move_keeps_and_names_the_rest(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        before: list[str],
+        after: list[str],
+        ext: str,
+    ) -> None:
+        """A ``KeyboardInterrupt`` that wasn't held back, raised before the second file moves."""
+        second = f"{self._TABLES[1]}{ext}"
+
+        def interrupt(patcher: pytest.MonkeyPatch) -> None:
+            move = _staging._move
+
+            def interrupted_move(
+                source: Path,
+                target: Path,
+                *,
+                overwrite: bool,
+                **probe: Callable[[], object],
+            ) -> None:
+                if target.name == second:
+                    raise KeyboardInterrupt
+                move(source, target, overwrite=overwrite, **probe)
+
+            patcher.setattr(_staging, "_move", interrupted_move)
+
+        output = self._overwrite(monkeypatch, tmp_path, before, after, interrupt)
+
+        entity_dir = tmp_path / "out" / "artists"
+        (staging,) = [p for p in (tmp_path / "out").iterdir() if p != entity_dir]
+        assert {p.name for p in staging.iterdir()} == {
+            f"{table}{ext}" for table in self._TABLES[1:]
+        }
+        assert self._ids(entity_dir / f"artists{ext}", "id") == [3, 4]
+        assert self._ids(staging / f"artist_aliases{ext}", "alias_id") == [21]
+        assert (
+            f"Interrupted. Moving the output into {entity_dir} stopped after 1 of {len(self._TABLES)} files. The "
+            f"completed files not moved yet are in {staging}. Move them by hand, or run again with --overwrite.\n"
         ) in output
 
 

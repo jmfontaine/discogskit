@@ -12,6 +12,10 @@ staging directory, which then holds the finished files, and names it in its erro
 same probes before the run, when the staging directory doesn't exist yet, so an unusable output fails before the
 input is decompressed.
 
+Ctrl+C part-way through the moves would leave the same mix, so ``commit()`` holds it back until the set is complete: a
+move only renames a file or gives it a second name, which is nearly instant. Only copying a file, the fallback without
+hard links, can take minutes, so Ctrl+C stops that, and the staging directory is kept and named as for a failed move.
+
 A run that fails removes the directories it created (``<output>``, its missing parents, ``<output>/<entity>/``) if
 they're empty, so no empty directory looks like output. Directories that existed before the run stay.
 """
@@ -21,16 +25,107 @@ from __future__ import annotations
 import errno
 import os
 import shutil
+import signal
 import sys
 import tempfile
-from contextlib import ExitStack
+import threading
+from collections.abc import Callable, Generator, Iterable
+from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self
 
 from discogskit.writers import OutputExistsError
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from types import FrameType, TracebackType
+
+
+class _HeldSigint:
+    """Decides when a ``with`` block on the main thread sees Ctrl+C: at once after ``release()``, else once it ends.
+
+    A Ctrl+C goes to the handler that was set before. If one held back ends the run, by ``KeyboardInterrupt`` as with
+    Python's own handler, the exception's message says what the block left on disk: the error the block failed with, else
+    ``outcome``. Off the main thread, where Python never runs a signal handler, or when SIGINT is ignored or has no
+    Python handler, no handler is set.
+    """
+
+    def __enter__(self) -> Self:
+        previous = signal.getsignal(signal.SIGINT)
+        if threading.current_thread() is threading.main_thread() and callable(previous):
+            self._previous = previous
+            signal.signal(signal.SIGINT, self._on_sigint)
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        if self._previous is not None:
+            signal.signal(signal.SIGINT, self._previous)
+        # Any other exception, KeyboardInterrupt above all, already ends the run.
+        if exc is None or isinstance(exc, Exception):
+            try:
+                self._deliver()
+            except KeyboardInterrupt:
+                raise KeyboardInterrupt(str(exc or self.outcome)) from exc
+
+    def __init__(self) -> None:
+        # The file being copied into place, or whose copy was stopped.
+        self.copy_target: Path | None = None
+        # Whether a KeyboardInterrupt was raised in the block, which _deliver() then raises again.
+        self.interrupted = False
+        self.outcome = ""
+        self._pending = False
+        self._previous: Callable[[int, FrameType | None], object] | None = None
+        self._released = False
+
+    @contextmanager
+    def copying(self, target: Path) -> Generator[None, None, None]:
+        """Let Ctrl+C stop the block, which copies a file to ``target``, already created."""
+        self.copy_target = target
+        try:
+            self.release()
+            yield
+        finally:
+            self.hold()
+        self.copy_target = None
+
+    def hold(self) -> None:
+        self._released = False
+
+    def release(self) -> None:
+        """Let Ctrl+C through until ``hold()``, starting with one held back so far."""
+        self._released = True
+        self._deliver()
+
+    def _deliver(self) -> None:
+        if self.interrupted:
+            raise KeyboardInterrupt
+        if self._pending and self._previous is not None:
+            self._pending = False
+            released = self._released
+            # If the handler raises, any further Ctrl+C is held back: it mustn't cut the cleanup short.
+            self._released = False
+            try:
+                self._previous(signal.SIGINT, None)
+            except KeyboardInterrupt:
+                self.interrupted = True
+                raise
+            self._released = released
+
+    def _on_sigint(self, signum: int, frame: object) -> None:
+        self._pending = True
+        if self._released:
+            self._deliver()
+
+
+# The commit() in progress, which lets Ctrl+C stop _copy_new().
+_held_sigint: ContextVar[_HeldSigint | None] = ContextVar(
+    "discogskit_held_sigint", default=None
+)
 
 
 class StagedFiles:
@@ -77,14 +172,54 @@ class StagedFiles:
                 self.discard()
                 raise
 
-    def commit(self) -> int:
-        """Move every staged file into the final directory. Returns their total size in bytes.
+    def commit(self, obsolete: Iterable[str] = ()) -> int:
+        """Move every staged file into the final directory, then delete the files named ``obsolete`` there. Returns the
+        moved files' total size in bytes.
 
         If a move fails, the staging directory is kept, ``discard()`` no longer deletes it, and the error names it:
         ``OutputExistsError`` if a file is in the way and overwrite is off, ``OSError`` otherwise.
         A final directory this call created is removed again if no file reached it, also when ``discard()`` follows
         another failure, such as Ctrl+C.
+
+        Ctrl+C before a file is in place stops the call there. A later one waits for the rest, then raises
+        ``KeyboardInterrupt`` with a message saying that the output is complete, or what failed. If it stops a copy, the
+        staging directory is kept and the message names it.
         """
+        with _HeldSigint() as held:
+            token = _held_sigint.set(held)
+            try:
+                total_bytes = self._move_all(held)
+                self._delete(obsolete)
+            finally:
+                _held_sigint.reset(token)
+            held.outcome = f"All {len(self.filenames)} files are in {self.final_dir}, and the output there is complete."
+        return total_bytes
+
+    def discard(self) -> None:
+        """Delete the staging directory, unless a failed ``commit()`` left finished files in it, then the directories
+        this run created, if they're empty; existing final files stay untouched.
+        """
+        if self._kept:
+            return
+        # Errors are ignored so cleanup never replaces the error that aborted the run.
+        shutil.rmtree(self.staging_dir, ignore_errors=True)
+        _remove_if_empty(self._created_dirs)
+
+    def path(self, name: str) -> Path:
+        return self.staging_dir / name
+
+    def _delete(self, obsolete: Iterable[str]) -> None:
+        for name in obsolete:
+            try:
+                (self.final_dir / name).unlink(missing_ok=True)
+            except OSError as exc:
+                raise OSError(
+                    f"The new output is in {self.final_dir}, but removing {name}, earlier output in another "
+                    f"compression, failed: {exc.strerror or exc}. Delete it before reading the directory."
+                ) from exc
+
+    def _move_all(self, held: _HeldSigint) -> int:
+        """Move the files for ``commit()``, then delete the staging directory."""
         total_bytes = 0
         moved = 0
         created_final = False
@@ -96,12 +231,20 @@ class StagedFiles:
             else:
                 created_final = True
                 self._created_dirs.insert(0, self.final_dir)
+            # Ctrl+C still stops the first move, and is held back as soon as that file is in place.
+            held.release()
             for name in self.filenames:
+                staged_path = self.staging_dir / name
                 final_path = self.final_dir / name
                 try:
-                    _move(
-                        self.staging_dir / name, final_path, overwrite=self._overwrite
-                    )
+                    try:
+                        _move(staged_path, final_path, overwrite=self._overwrite)
+                    finally:
+                        held.hold()
+                except KeyboardInterrupt:
+                    if not _finish_move(staged_path, final_path):
+                        raise
+                    held.interrupted = True
                 except FileExistsError as exc:
                     self._kept = True
                     raise OutputExistsError(
@@ -120,21 +263,19 @@ class StagedFiles:
                 f"Moving the output into {self.final_dir} failed after {moved} of {len(self.filenames)} files: "
                 f"{exc}. The completed files not moved yet are in {self.staging_dir}."
             ) from exc
+        except KeyboardInterrupt:
+            copy = held.copy_target
+            if not moved and copy is None:
+                raise
+            self._kept = True
+            incomplete = f" There may be an incomplete copy at {copy}." if copy else ""
+            raise KeyboardInterrupt(
+                f"Moving the output into {self.final_dir} stopped after {moved} of {len(self.filenames)} files."
+                f"{incomplete} The completed files not moved yet are in {self.staging_dir}. Move them by hand, or run "
+                "again with --overwrite."
+            ) from None
         shutil.rmtree(self.staging_dir, ignore_errors=True)
         return total_bytes
-
-    def discard(self) -> None:
-        """Delete the staging directory, unless a failed ``commit()`` left finished files in it, then the directories
-        this run created, if they're empty; existing final files stay untouched.
-        """
-        if self._kept:
-            return
-        # Errors are ignored so cleanup never replaces the error that aborted the run.
-        shutil.rmtree(self.staging_dir, ignore_errors=True)
-        _remove_if_empty(self._created_dirs)
-
-    def path(self, name: str) -> Path:
-        return self.staging_dir / name
 
 
 def check_output_dir(output_dir: Path, entity_name: str, *, overwrite: bool) -> None:
@@ -189,6 +330,19 @@ def _move(
     os.unlink(source)
 
 
+def _finish_move(source: Path, target: Path) -> bool:
+    """Whether the ``_move()`` that ``KeyboardInterrupt`` ended had put the file in place; deletes ``source`` then."""
+    if not source.exists():
+        return True
+    # lstat() throughout: the target may be an older symlink, even a broken one.
+    if not os.path.lexists(target) or not os.path.samestat(
+        source.lstat(), target.lstat()
+    ):
+        return False
+    source.unlink()  # It was linked, but not deleted yet.
+    return True
+
+
 def _copy_new(source: Path, target: Path, on_created: Callable[[], object]) -> None:
     """Copy ``source`` to ``target``, calling ``on_created`` once ``target`` is created. Raises ``FileExistsError`` if
     ``target`` exists.
@@ -197,10 +351,20 @@ def _copy_new(source: Path, target: Path, on_created: Callable[[], object]) -> N
     deleting the path would delete.
     """
     copy = None  # Set once target is created. Closing either file can fail too.
+    held = _held_sigint.get()  # None for a probe, which holds nothing back.
     try:
-        with source.open("rb") as original, target.open("xb") as copy:
-            on_created()
-            shutil.copyfileobj(original, copy, 2**20)
+        with source.open("rb") as original:
+            if held is not None:
+                # Lets a Ctrl+C held back so far stop the copy before target is created. One landing while target is
+                # created is held back until copying() records target.
+                held.release()
+                held.hold()
+            with (
+                target.open("xb") as copy,
+                nullcontext() if held is None else held.copying(target),
+            ):
+                on_created()
+                shutil.copyfileobj(original, copy, 2**20)
     except OSError as exc:
         if copy is None:
             raise
