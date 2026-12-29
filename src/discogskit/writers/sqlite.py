@@ -319,10 +319,11 @@ class SQLiteWriter:
         root = entity.table_order[0]
         fk_col = entity.fk_column
         try:
-            # Off until the tables are replaced, even with --fk: when enforced, a drop runs ON DELETE actions, and some
-            # tables a user made reference each other can't be dropped in any order. Without --fk, it stays off; SQLite
-            # can be built with it on by default (SQLITE_DEFAULT_FOREIGN_KEYS).
-            cur.execute("PRAGMA foreign_keys=OFF")
+            # With --fk, off only while replacing tables: when enforced, a drop runs ON DELETE actions, and some tables
+            # a user made reference each other can't be dropped in any order. Without --fk, off for the whole load;
+            # SQLite can be built with it on by default (SQLITE_DEFAULT_FOREIGN_KEYS).
+            if self._overwrite or not self._fk:
+                cur.execute("PRAGMA foreign_keys=OFF")
             cur.execute("BEGIN IMMEDIATE")
             self.check(entity)
             if self._overwrite:

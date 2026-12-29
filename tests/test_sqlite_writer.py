@@ -910,6 +910,43 @@ class TestSQLiteWriter:
         ).fetchall() == [("Björk",), ("ビョーク",)]
         conn.close()
 
+    @pytest.mark.parametrize("overwrite", [False, True], ids=["create", "overwrite"])
+    @pytest.mark.parametrize("fk", [False, True], ids=["no-fk", "fk"])
+    def test_setup_enforces_foreign_keys_except_to_replace_tables(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        entity: EntityDef,
+        ipc_dict: dict[str, pa.Buffer],
+        fk: bool,
+        overwrite: bool,
+    ) -> None:
+        """With --fk, foreign keys are enforced while tables are created, unless they replace others, and afterwards.
+        Without it, they never are, even when SQLite enforces them by default (#321)."""
+        db_path = str(tmp_path / "test.db")
+        if overwrite:
+            self._load(db_path, entity, ipc_dict, fk=fk)
+        writer = SQLiteWriter(db_path, fk=fk, overwrite=overwrite)
+        conn = writer._connection()
+        generate_ddl = sqlite.generate_ddl
+        modes = []
+
+        def record_mode(*args: Any, **kwargs: Any) -> str:
+            # The mode can't change inside the transaction, so it's also the drops'.
+            assert conn.in_transaction
+            modes.append(conn.execute("PRAGMA foreign_keys").fetchone()[0])
+            return generate_ddl(*args, **kwargs)
+
+        monkeypatch.setattr(sqlite, "generate_ddl", record_mode)
+        try:
+            # The opposite of what setup() must end with.
+            conn.execute(f"PRAGMA foreign_keys={'OFF' if fk else 'ON'}")
+            writer.setup(entity)
+            assert modes == [int(fk and not overwrite)] * len(entity.table_order)
+            assert conn.execute("PRAGMA foreign_keys").fetchone() == (int(fk),)
+        finally:
+            writer.close()
+
     @pytest.mark.parametrize("honored", [0, 1], ids=["unsupported", "not-restored"])
     def test_setup_with_fk_fails_when_enforcement_stays_off(
         self,
