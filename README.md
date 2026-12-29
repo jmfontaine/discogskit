@@ -93,13 +93,30 @@ read the same `.xml`. A run that finishes while another still reads it leaves it
 through a `<name>.xml.lock` file, which stays next to the dump; delete it only while no run is using that dump.
 
 discogskit only reuses or deletes a `.xml` it decompressed itself. Next to each one it writes a `<name>.xml.discogskit`
-marker recording the `.xml.gz` it came from (path, size and modification time), and removes the marker along with the
-`.xml`. A `.xml` is reused only when its marker matches the `.xml.gz` named on the command line; otherwise, such as a
-`--keep-xml` copy from an older dump of the same name, or an empty `.xml`, it is decompressed again. Size and
-modification time are a freshness check, not a content check: a different `.xml.gz` with the same path, size and
-modification time would not be noticed. A `.xml` without a marker, such as one made with `gunzip -k`, is never read,
-replaced or deleted: the run stops with `<name>.xml exists but wasn't written by discogskit; move or delete it`. The
-same applies to a `--keep-xml` copy left by an older discogskit version, which wrote no marker.
+marker recording the `.xml.gz` it came from (path, size and modification time) and the `.xml` itself (inode, size and
+modification time), and removes the marker along with the `.xml`. A `.xml` is reused only when its marker matches both
+it and the `.xml.gz` named on the command line. When only the `.xml.gz` differs, such as for a `--keep-xml` copy from an
+older dump of the same name, or when a `.xml` with a marker is empty, it is decompressed again. Size and modification
+time are a freshness check, not a content check: a different `.xml.gz` with the same path, size and modification time
+would not be noticed, nor would a `.xml` edited in place that keeps its size and modification time.
+
+When discogskit can't tell that it wrote the `.xml`, it doesn't read, replace or delete it. The run stops with one of
+these messages:
+
+- `<name>.xml exists but wasn't written by discogskit; move or delete it`: there is no marker, as for a `.xml` made with
+  `gunzip -k`, or the file appeared while the run was checking or decompressing the dump.
+- `<name>.xml was replaced or modified after discogskit wrote it; move or delete it`: the marker records another file.
+  Copying a kept `.xml` to another disk or restoring it from a backup has the same effect. If the filesystem doesn't
+  keep inode numbers stable, this can also happen to a `.xml` nobody replaced.
+- `<name>.xml can't be confirmed as discogskit's (its marker, <name>.xml.discogskit, is damaged or from an older
+  version); move or delete it`: older versions recorded only the `.xml.gz` in the marker, so a `.xml` they left behind
+  stops the first run after an upgrade.
+
+In each case, move the `.xml` to another directory or rename it if you want to keep it, or delete it if you don't, then
+run the command again: it decompresses the `.xml.gz` anew. The marker can stay. If the `.xml` is replaced or modified
+while a run uses it, that run leaves it in place when it finishes. Still, don't put a file at that path during a run:
+discogskit checks right before it replaces or deletes the `.xml`, but a file that arrives between that check and the
+next step is lost.
 
 In every output format, a value missing from the XML is `NULL` (`null` in JSONL), while a text value that is present but
 empty is an empty string: `<country/>` gives `""`, no `<country>` element gives `NULL`. List columns follow the same
@@ -601,7 +618,7 @@ and name may change in any release.
 | `detect_entity(filename)` | The entity a Discogs dump file name holds, e.g. `artists` |
 | `OutputExistsError` | Raised when the output exists and the writer doesn't overwrite it |
 | `DecompressError` | Raised when a `.xml.gz` is truncated, corrupt or not gzip |
-| `ForeignXmlError` | Raised when the `.xml` next to the dump wasn't written by discogskit; move or delete it |
+| `ForeignXmlError` | Raised when the `.xml` next to the dump can't be shown to be the one discogskit wrote; move or delete it |
 | `UnhandledElementsError` | Raised by a `strict` run whose input has XML elements, attributes or text no parser handled, before the writer's `finalize()`; its `entity` and `paths` attributes name them |
 
 `get_writer()` and `get_file_writer()` raise `ValueError` for an option they can't use, such as a codec the format

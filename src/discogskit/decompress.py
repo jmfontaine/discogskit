@@ -25,14 +25,18 @@ it on the current console in every other case.
 
 Only an XML discogskit wrote is reused or deleted.  Before that rename,
 decompression writes a ``<name>.xml.discogskit`` marker recording the source
-``.gz`` (resolved path, size, mtime).  An XML whose marker matches the ``.gz``
-is reused; one whose marker doesn't (an older dump of the same name) or that
-is empty is decompressed again; one with no marker is someone else's file, so
-the run fails without touching it.  Size and mtime are a freshness check, not
-proof the content matches: a ``.gz`` replaced by one of the same size and
-mtime isn't noticed.  The marker goes in before the XML and out after it, so
-a crash in between leaves a marker without an XML (decompressed again), never
-an XML without its marker.
+``.gz`` (resolved path, size, mtime) and the XML itself (inode, size, mtime,
+which the rename keeps).  An XML its marker identifies is reused if the marker
+matches the ``.gz`` too, and decompressed again if it doesn't (an older dump of
+the same name).  An XML that has no marker, that isn't the one its marker
+records, or whose marker records none (older versions wrote only the ``.gz``'s
+part) may be someone else's file, so the run fails without touching it.  An
+empty XML with a marker holds nothing to lose and is decompressed again.  Size
+and mtime are a freshness check, not proof the content matches: a ``.gz``
+replaced by one of the same size and mtime isn't noticed, nor is an XML edited
+in place that keeps both.  The marker goes in before the XML and out after it,
+so a crash in between leaves a marker without an XML (decompressed again),
+never an XML without its marker.
 
 Runs on the same dump (say a ``convert`` and a ``load``) coordinate through a
 ``filelock.ReadWriteLock`` on ``<name>.xml.lock``:
@@ -40,7 +44,9 @@ Runs on the same dump (say a ``convert`` and a ``load``) coordinate through a
 - Write lock to decompress or delete the XML.  Only the writer touches
   ``.partial``, so one found while holding the lock is a crashed run's leftover.
 - Read lock while a run reads the XML.  A finishing run deletes it only if it
-  gets the write lock without waiting; otherwise the last reader decides.
+  gets the write lock without waiting; otherwise the last reader decides.  The
+  lock binds only discogskit's runs, so it then checks that the XML is still
+  the one it leased.
 
 The lock file stays next to the dump: deleting it would let a run still
 waiting on the old file and a new run on a fresh one both hold "the" lock.
@@ -112,19 +118,27 @@ class DecompressError(Exception):
 
 
 class ForeignXmlError(Exception):
-    """Raised when the dump's ``.xml`` exists but discogskit didn't write it."""
+    """Raised when the dump's ``.xml`` exists but can't be shown to be the one
+    discogskit wrote; ``reason`` says why.
+    """
 
-    def __init__(self, xml_path: Path) -> None:
-        super().__init__(
-            f"{xml_path.name} exists but wasn't written by discogskit; "
-            "move or delete it"
-        )
+    def __init__(
+        self, xml_path: Path, reason: str = "exists but wasn't written by discogskit"
+    ) -> None:
+        super().__init__(f"{xml_path.name} {reason}; move or delete it")
 
 
 class XmlLease:
     """A run's read lock on a complete decompressed XML, from ``ensure_xml``."""
 
-    def __init__(self, lock: ReadWriteLock, marker_path: Path, xml_path: Path) -> None:
+    def __init__(
+        self,
+        identity: dict[str, int] | None,
+        lock: ReadWriteLock,
+        marker_path: Path,
+        xml_path: Path,
+    ) -> None:
+        self._identity = identity
         self._lock: ReadWriteLock | None = lock
         self._marker_path = marker_path
         self._xml_path = xml_path
@@ -133,7 +147,7 @@ class XmlLease:
         """Stop using the XML.  Calls after the first do nothing.
 
         With ``remove_xml``, deletes the XML unless another run still reads it,
-        in which case that run decides, or discogskit didn't write it.
+        in which case that run decides, or it's no longer the leased file.
         """
         lock = self._lock
         if lock is None:
@@ -156,6 +170,12 @@ class XmlLease:
                     f"kept {self._xml_path.name}, not written by discogskit",
                 )
                 return
+            if _xml_identity(self._xml_path) not in (None, self._identity):
+                status(
+                    "Cleanup",
+                    f"kept {self._xml_path.name}, replaced or modified during the run",
+                )
+                return
             # XML first, its removal on disk before the marker's: a crash in
             # between must not leave the XML without its marker.
             self._xml_path.unlink(missing_ok=True)
@@ -169,21 +189,39 @@ class _Cache(enum.Enum):
     """What ``ensure_xml`` finds at the XML's path."""
 
     ABSENT = enum.auto()
-    EMPTY = enum.auto()  # discogskit's, for this .gz, but 0 bytes
+    CHANGED = enum.auto()  # not the XML its marker records
+    EMPTY = enum.auto()  # 0 bytes, with a marker for this .gz
     FOREIGN = enum.auto()  # no marker: not discogskit's
     FRESH = enum.auto()  # discogskit's, for this .gz
-    STALE = enum.auto()  # discogskit's, for another .gz (or an unreadable marker)
+    STALE = enum.auto()  # discogskit's (or 0 bytes), with a marker for another .gz
+    UNIDENTIFIED = enum.auto()  # its marker records no XML, or is damaged
 
 
-def _source_identity(gz_path: Path) -> bytes:
-    """The marker content for ``gz_path``: its resolved path, mtime and size."""
+def _source_identity(gz_path: Path) -> dict[str, int | str]:
+    """What the marker records of ``gz_path``: its resolved path, mtime and size."""
     stat = gz_path.stat()
-    identity = {
+    return {
         "gz_path": str(gz_path.resolve()),
         "mtime_ns": stat.st_mtime_ns,
         "size": stat.st_size,
     }
-    return json.dumps(identity, sort_keys=True).encode()
+
+
+def _xml_identity(xml_path: Path) -> dict[str, int] | None:
+    """What the marker records of the XML, or ``None`` if there is no file.
+
+    Renaming a file keeps all of it.  The inode tells the XML from a file of
+    the same size and mtime renamed over it.
+    """
+    try:
+        stat = xml_path.stat()
+    except FileNotFoundError:
+        return None
+    return {
+        "inode": stat.st_ino,
+        "mtime_ns": stat.st_mtime_ns,
+        "size": stat.st_size,
+    }
 
 
 def _sync_dir(directory: Path) -> None:
@@ -201,19 +239,27 @@ def _sync_dir(directory: Path) -> None:
         os.close(fd)
 
 
-def _cache_state(gz_path: Path, marker_path: Path, xml_path: Path) -> _Cache:
-    """Classify the XML at ``xml_path``; call with the read or write lock held."""
-    try:
-        xml_size = xml_path.stat().st_size
-    except FileNotFoundError:
+def _cache_state(
+    gz_path: Path, marker_path: Path, xml_identity: dict[str, int] | None
+) -> _Cache:
+    """Classify the XML ``xml_identity`` was taken from; call with the read or
+    write lock held since before it was taken.
+    """
+    if xml_identity is None:
         return _Cache.ABSENT
     try:
-        recorded = marker_path.read_bytes()
+        recorded = json.loads(marker_path.read_bytes())
     except FileNotFoundError:
         return _Cache.FOREIGN
-    if recorded != _source_identity(gz_path):
+    except ValueError:  # not JSON, or not even text
+        recorded = None
+    if not isinstance(recorded, dict):
+        recorded = {}
+    if xml_identity["size"] and recorded.get("xml") != xml_identity:
+        return _Cache.CHANGED if "xml" in recorded else _Cache.UNIDENTIFIED
+    if recorded.get("source") != _source_identity(gz_path):
         return _Cache.STALE
-    return _Cache.FRESH if xml_size else _Cache.EMPTY
+    return _Cache.FRESH if xml_identity["size"] else _Cache.EMPTY
 
 
 def _acquire(acquire: Callable[..., object], xml_name: str) -> None:
@@ -237,7 +283,7 @@ def ensure_xml(gz_path: Path, xml_path: Path, workers: int) -> XmlLease:
 
     Returns once the .xml is complete, holding a read lock until ``release()``.
     Raises ``ForeignXmlError``, without touching the file, if the .xml exists
-    but discogskit didn't write it.
+    but can't be shown to be the one discogskit wrote.
     """
     lock = ReadWriteLock(
         xml_path.with_name(xml_path.name + ".lock"), is_singleton=False
@@ -247,8 +293,18 @@ def ensure_xml(gz_path: Path, xml_path: Path, workers: int) -> XmlLease:
     decompressed = False
 
     def usable(state: _Cache) -> bool:
+        if state is _Cache.CHANGED:
+            raise ForeignXmlError(
+                xml_path, "was replaced or modified after discogskit wrote it"
+            )
         if state is _Cache.FOREIGN:
             raise ForeignXmlError(xml_path)
+        if state is _Cache.UNIDENTIFIED:
+            raise ForeignXmlError(
+                xml_path,
+                f"can't be confirmed as discogskit's (its marker, {marker_path.name},"
+                " is damaged or from an older version)",
+            )
         # A .gz holding an empty XML decompresses to an empty XML every time:
         # once is enough, and the splitter reports it.
         return state is _Cache.FRESH or (decompressed and state is _Cache.EMPTY)
@@ -258,17 +314,21 @@ def ensure_xml(gz_path: Path, xml_path: Path, workers: int) -> XmlLease:
             _acquire(lock.acquire_read, xml_path.name)
             # Nobody holds the write lock, so nobody is writing this.
             partial_path.unlink(missing_ok=True)
-            if usable(_cache_state(gz_path, marker_path, xml_path)):
+            identity = _xml_identity(xml_path)
+            if usable(_cache_state(gz_path, marker_path, identity)):
                 if not decompressed:
                     status("Decompress", f"cached {xml_path.name}")
-                return XmlLease(lock, marker_path, xml_path)
+                return XmlLease(identity, lock, marker_path, xml_path)
             lock.release()
 
             _acquire(lock.acquire_write, xml_path.name)
             try:
                 # Another run may have decompressed it while we waited.
-                if not usable(_cache_state(gz_path, marker_path, xml_path)):
-                    _decompress(gz_path, marker_path, partial_path, xml_path, workers)
+                identity = _xml_identity(xml_path)
+                if not usable(_cache_state(gz_path, marker_path, identity)):
+                    _decompress(
+                        gz_path, marker_path, partial_path, xml_path, workers, identity
+                    )
                     decompressed = True
             finally:
                 # Loop to take the read lock and check again: another run can
@@ -280,12 +340,23 @@ def ensure_xml(gz_path: Path, xml_path: Path, workers: int) -> XmlLease:
 
 
 def _decompress(
-    gz_path: Path, marker_path: Path, partial_path: Path, xml_path: Path, workers: int
+    gz_path: Path,
+    marker_path: Path,
+    partial_path: Path,
+    xml_path: Path,
+    workers: int,
+    xml_identity: dict[str, int] | None,
 ) -> None:
     """Decompress into ``partial_path``, then rename it to ``xml_path``.
 
-    Any XML already there is discogskit's (stale or empty), so it's replaced.
+    The XML ``xml_identity`` was taken from, if any, is discogskit's (stale) or
+    empty, so it's replaced.  Raises ``ForeignXmlError`` if another file is
+    there by now or appears meanwhile.
     """
+    # Classifying it read the marker and the .gz since: time for another file
+    # to take its place.
+    if _xml_identity(xml_path) not in (None, xml_identity):
+        raise ForeignXmlError(xml_path)
     # Remove a stale XML before its marker, and both before writing anything:
     # the new marker must never vouch for the old XML, even after a power loss.
     # Synced even if the XML is already gone: a run that crashed right after
@@ -314,15 +385,22 @@ def _decompress(
         partial_path.unlink(missing_ok=True)
         raise
     try:
+        # Of the .partial: the marker goes in before the rename, which keeps it.
+        recorded = {"source": source, "xml": _xml_identity(partial_path)}
         with open(marker_path, "wb") as marker:
-            marker.write(source)
+            marker.write(json.dumps(recorded, sort_keys=True).encode())
             marker.flush()
             os.fsync(marker.fileno())
         # The marker must be on disk before the rename, which would otherwise
         # leave an XML without its marker after a power loss.
         _sync_dir(marker_path.parent)
+        # The XML was removed above and other runs are locked out, so one here
+        # is someone else's, and the rename would silently overwrite it.
+        # Checked last, as decompression and the syncs above take time.
+        if xml_path.exists():
+            raise ForeignXmlError(xml_path)
         os.replace(partial_path, xml_path)
-    except OSError:
+    except (ForeignXmlError, OSError):
         # Not a decompression failure: surface the real filesystem error.
         # The XML wasn't published, so neither file may stay.  (Not on
         # Ctrl+C: the rename may have finished, and its XML needs the marker.)
