@@ -12,6 +12,9 @@ jobs:
   # Linux and macOS; nothing is built or published unless every check passes.
   qa:
     name: QA
+    permissions:
+      actions: read # `CI passed` in qa.yml lists the jobs of the run
+      contents: read
     uses: ./.github/workflows/qa.yml
     with:
       macos: true

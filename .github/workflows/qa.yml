@@ -22,7 +22,8 @@ permissions:
   contents: read
 
 # Only the `CI passed` job is a required check, and it needs every other job, so jobs can be added, renamed or resized
-# without touching the ruleset. Keep its `needs` in step with the jobs.
+# without touching the ruleset. Keep its `needs` and scripts/check_ci_jobs.py in step with the jobs, their names and
+# their matrices.
 # Naming a job after matrix values also stops GitHub appending "(ubuntu-latest)".
 #
 # Every job sets UV_PYTHON: uv otherwise takes the version from the tracked .python-version, which
@@ -32,8 +33,74 @@ permissions:
 # deliberately, in every workflow at once.
 
 jobs:
+  # `version-only` for a pull request that changes the project version and nothing else, `full` for everything else: a
+  # push, a manual run, a release, and any pull request the check refuses or can't judge. If this job itself fails, no
+  # check runs and `CI passed` fails.
+  select:
+    name: Select checks
+    runs-on: ubuntu-latest
+    outputs:
+      selected: ${{ steps.select.outputs.selected }}
+    steps:
+      - name: Check out the merge commit and its history
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # The script comes from the base, so the old one judges a pull request that edits it. This workflow comes from the
+      # pull request: an edit to it can change the selection, which the review of that change must catch.
+      - name: Select the checks
+        id: select
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          selected=full
+          script="$RUNNER_TEMP/check_version_only.py"
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            reason="not a pull request"
+          elif ! git show "$GITHUB_SHA^1:scripts/check_version_only.py" >"$script"; then
+            reason="the base has no version-only check"
+          elif reason=$(python3 "$script" "$GITHUB_SHA" "$HEAD_SHA" 2>&1); then
+            selected=version-only
+          fi
+          echo "selected=$selected" >>"$GITHUB_OUTPUT"
+          echo "Selected checks: $selected ($reason)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # What a change of version can break: the lockfile, the packages and the installed CLI. One Python is enough, since
+  # nothing that differs between versions changes.
+  version-only:
+    name: Version-only checks
+    needs: [select]
+    if: needs.select.outputs.selected == 'version-only'
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: "3.15"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.1"
+
+      - name: Set up Python
+        run: uv python install "$UV_PYTHON"
+
+      - name: Check the lockfile
+        run: uv lock --check
+
+      - name: Build
+        run: uv build
+
+      - name: Check the packages and the installed CLI
+        run: uv run --no-project python scripts/check_package.py dist
+
   lint:
     name: Lint
+    needs: [select]
+    if: needs.select.outputs.selected == 'full'
     runs-on: ubuntu-latest
     env:
       UV_PYTHON: "3.15"
@@ -69,6 +136,8 @@ jobs:
   # KLUDGE: Separate job because deadcode uses ast.Str which was removed in Python 3.14
   dead-code:
     name: Dead code
+    needs: [select]
+    if: needs.select.outputs.selected == 'full'
     runs-on: ubuntu-latest
     env:
       UV_PYTHON: "3.13"
@@ -92,6 +161,8 @@ jobs:
   typecheck:
     # ty checks against the platform it runs on, so it runs on each OS.
     name: Type check${{ matrix.os == 'macos-latest' && ' (macOS)' || '' }}
+    needs: [select]
+    if: needs.select.outputs.selected == 'full'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -121,6 +192,8 @@ jobs:
 
   test:
     name: Test (Python ${{ matrix.python-version }}${{ matrix.os == 'macos-latest' && ', macOS' || '' }})
+    needs: [select]
+    if: needs.select.outputs.selected == 'full'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -155,6 +228,8 @@ jobs:
   # dependency calling a deprecated API fails now rather than when that API is removed.
   test-lowest:
     name: Test (lowest dependencies)
+    needs: [select]
+    if: needs.select.outputs.selected == 'full'
     runs-on: ubuntu-latest
     env:
       DISCOGSKIT_REQUIRE_DOCKER: "1"
@@ -182,10 +257,28 @@ jobs:
 
   ci-passed:
     name: CI passed
-    needs: [dead-code, lint, test, test-lowest, typecheck]
+    needs: [dead-code, lint, select, test, test-lowest, typecheck, version-only]
     if: always()
     runs-on: ubuntu-latest
+    permissions:
+      actions: read # Lists the jobs of this run. A workflow that calls this one must grant it.
+      contents: read
     steps:
-      - name: Fail unless every job passed
+      # The script below also covers these. This step doesn't depend on it, since a pull request can break the script.
+      - name: Fail when a job failed
         if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: exit 1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Fail unless every selected job succeeded
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MACOS: ${{ inputs.macos || false }}
+          NEEDS: ${{ toJSON(needs) }}
+          SELECTED: ${{ needs.select.outputs.selected }}
+        run: >-
+          python3 scripts/check_ci_jobs.py "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$SELECTED"
+          --macos "$MACOS" --needs "$NEEDS" --wait 60
