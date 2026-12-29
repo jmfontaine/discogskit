@@ -106,9 +106,12 @@ which is much larger than the `.gz`. The `.xml` is deleted after a successful ru
 - Runs on the same dump can overlap (a `convert` and a `load`): one decompresses while the others wait, then all
   read the same `.xml`. They coordinate through `<name>.xml.lock`, which stays next to the dump; delete it only
   while no run uses that dump.
-- discogskit reuses or deletes only a `.xml` it wrote itself, recorded in a `<name>.xml.discogskit` marker. A
-  `.xml` without a marker (from `gunzip -k`, or an older discogskit) stops the run with
-  `<name>.xml exists but wasn't written by discogskit; move or delete it`. Ask the user before deleting it.
+- discogskit reuses or deletes only a `.xml` it wrote itself, recorded in a `<name>.xml.discogskit` marker. Any other
+  `.xml` stops the run with a message ending in `move or delete it`: one without a marker (from `gunzip -k`), one
+  replaced, modified or copied since discogskit wrote it, or one whose marker is damaged or from an older discogskit.
+  Move the `.xml` away and run again; the marker can stay. Ask the user before deleting it. Two exceptions: an empty
+  `.xml` with a marker is decompressed again, and an edit that keeps the file's size and modification time isn't
+  noticed.
 
 ## Workflows
 
@@ -154,7 +157,7 @@ Ctrl+C exits 130.
 | `two inputs for <entity>` / `same file given twice` | One dump per entity per run; split into several runs |
 | `Output files already exist in ...` / `Tables already exist in ...` | Pass `--overwrite`, or another `--output`, database or `--pg-schema` |
 | `Can't overwrite tables in schema ...: other objects depend on them` | Your views or foreign keys use the tables; the message lists them. Drop them, or load into another schema |
-| `<name>.xml exists but wasn't written by discogskit` | A foreign `.xml` next to the dump; move it away (ask first) |
+| `<name>.xml exists but wasn't written by discogskit` / `... was replaced or modified after discogskit wrote it` / `... can't be confirmed as discogskit's` | A `.xml` next to the dump that may not be discogskit's; move it away (ask first) |
 | `unsupported compression '<codec>' for <format>` | Parquet takes `zstd`, `snappy`, `gzip`, `brotli`, `none`; JSONL `gzip`, `bzip2`, `none` |
 | `--pg-... can only be used with PostgreSQL, not a SQLite DSN` | Drop the `--pg-*` flags for SQLite |
 | `Duplicate <entity> id: <n>` or another value error naming a chunk and line | The dump has a record discogskit can't store as is; nothing is coerced. Report it with the message |

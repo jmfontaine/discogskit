@@ -6,6 +6,7 @@ import errno
 import functools
 import gzip
 import io
+import json
 import multiprocessing
 import os
 import random
@@ -92,6 +93,16 @@ def _record_decompressions(monkeypatch):
 
     monkeypatch.setattr(decompress, "_decompress", recording_decompress)
     return decompressed
+
+
+def _replace_keeping_size_and_mtime(path, content):
+    """Rename a new file holding ``content`` over ``path``, with the same size and mtime."""
+    stat = path.stat()
+    assert len(content) == stat.st_size
+    replacement = path.with_name("replacement")
+    replacement.write_bytes(content)
+    os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    replacement.replace(path)
 
 
 def _run_patched_child(patches, *args):
@@ -873,6 +884,44 @@ class TestCachedXml:
         assert decompressed == [gz_path]
         assert xml_path.read_bytes() == (newer if change == "content" else _XML)
 
+    @pytest.mark.parametrize("gz_changed", [False, True], ids=["same_gz", "newer_gz"])
+    @pytest.mark.parametrize("how", ["modified", "renamed_over"])
+    def test_changed_cached_xml_rejected_and_untouched(
+        self, monkeypatch, tmp_path, gz_changed, how
+    ):
+        """The marker a ``--keep-xml`` run left doesn't vouch for another file at its path."""
+        gz_path = _write_gz(tmp_path / "test.xml.gz")
+        xml_path = tmp_path / "test.xml"
+        _leave_cached_xml(gz_path, xml_path)
+        # Of the same size and mtime when renamed over, so only the file itself tells them apart.
+        users_own = _XML.replace(b"hello", b"other")
+        if how == "modified":
+            stat = xml_path.stat()
+            xml_path.write_bytes(users_own)
+            os.utime(xml_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9))
+        else:
+            _replace_keeping_size_and_mtime(xml_path, users_own)
+        if gz_changed:
+            _write_gz(gz_path, _XML.replace(b"hello", b"newer dump"))
+        decompressed = _record_decompressions(monkeypatch)
+
+        for _ in range(2):  # the failed attempt doesn't adopt the file either
+            with pytest.raises(
+                ForeignXmlError,
+                match=r"^test\.xml was replaced or modified after discogskit wrote it; "
+                r"move or delete it$",
+            ):
+                ensure_xml(gz_path, xml_path, workers=1)
+
+        assert decompressed == []
+        assert xml_path.read_bytes() == users_own
+
+        # What the message says to do is enough, with the marker still there.
+        xml_path.rename(tmp_path / "moved.xml")
+        ensure_xml(gz_path, xml_path, workers=1).release(remove_xml=False)
+        assert decompressed == [gz_path]
+        assert xml_path.read_bytes() == gzip.decompress(gz_path.read_bytes())
+
     def test_empty_cached_xml_recovered(self, tmp_path):
         gz_path = _write_gz(tmp_path / "test.xml.gz")
         xml_path = tmp_path / "test.xml"
@@ -882,6 +931,26 @@ class TestCachedXml:
         ensure_xml(gz_path, xml_path, workers=1).release(remove_xml=False)
 
         assert xml_path.read_bytes() == _XML
+
+    def test_file_created_during_decompression_not_overwritten(
+        self, monkeypatch, tmp_path
+    ):
+        gz_path = _write_gz(tmp_path / "test.xml.gz")
+        xml_path = tmp_path / "test.xml"
+        real_run = decompress._run_decompress_child
+
+        def run_then_create_xml(*args):
+            real_run(*args)
+            xml_path.write_bytes(b"the user's own file")
+
+        monkeypatch.setattr(decompress, "_run_decompress_child", run_then_create_xml)
+
+        with pytest.raises(ForeignXmlError, match=r"wasn't written by discogskit"):
+            ensure_xml(gz_path, xml_path, workers=1)
+
+        assert xml_path.read_bytes() == b"the user's own file"
+        assert not (tmp_path / "test.xml.discogskit").exists()
+        assert not (tmp_path / "test.xml.partial").exists()
 
     def test_foreign_xml_rejected_and_untouched(self, monkeypatch, tmp_path):
         """An XML a user made (``gunzip -k``, trimmed copy) is never converted or deleted."""
@@ -933,6 +1002,39 @@ class TestCachedXml:
         assert decompressed == []
         assert xml_path.read_bytes() == _XML
 
+    @pytest.mark.parametrize("marker", ["gz_only", "not_json", "not_an_object"])
+    def test_marker_not_identifying_xml_rejected_and_untouched(
+        self, monkeypatch, tmp_path, marker
+    ):
+        """A marker from a version that recorded only the .gz, or a damaged one, proves nothing about the XML."""
+        gz_path = _write_gz(tmp_path / "test.xml.gz")
+        xml_path = tmp_path / "test.xml"
+        xml_path.write_bytes(_XML)
+        stat = gz_path.stat()
+        gz_only = {
+            "gz_path": str(gz_path.resolve()),
+            "mtime_ns": stat.st_mtime_ns,
+            "size": stat.st_size,
+        }
+        content = {
+            "gz_only": json.dumps(gz_only, sort_keys=True).encode(),
+            "not_an_object": b"[]",
+            "not_json": b"\xff",
+        }[marker]
+        (tmp_path / "test.xml.discogskit").write_bytes(content)
+        decompressed = _record_decompressions(monkeypatch)
+
+        with pytest.raises(
+            ForeignXmlError,
+            match=r"^test\.xml can't be confirmed as discogskit's \(its marker, "
+            r"test\.xml\.discogskit, is damaged or from an older version\); "
+            r"move or delete it$",
+        ):
+            ensure_xml(gz_path, xml_path, workers=1)
+
+        assert decompressed == []
+        assert xml_path.read_bytes() == _XML
+
     def test_own_leftover_reused(self, monkeypatch, tmp_path):
         gz_path = _write_gz(tmp_path / "test.xml.gz")
         xml_path = tmp_path / "test.xml"
@@ -943,6 +1045,20 @@ class TestCachedXml:
 
         assert decompressed == []
         assert xml_path.read_bytes() == _XML
+
+    def test_xml_replaced_during_run_survives_cleanup(self, tmp_path):
+        gz_path = _write_gz(tmp_path / "test.xml.gz")
+        xml_path = tmp_path / "test.xml"
+        lease = ensure_xml(gz_path, xml_path, workers=1)
+        users_own = _XML.replace(b"hello", b"other")
+        _replace_keeping_size_and_mtime(xml_path, users_own)
+        out = io.StringIO()
+
+        with using(Console(file=out, width=200)):
+            lease.release(remove_xml=True)
+
+        assert xml_path.read_bytes() == users_own
+        assert "kept test.xml, replaced or modified during the run" in out.getvalue()
 
 
 class TestConcurrentRuns:
