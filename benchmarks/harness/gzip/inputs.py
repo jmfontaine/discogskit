@@ -23,15 +23,14 @@ _HEADER = struct.Struct("<2s2BI2B")
 
 
 def _provenance(path: Path, dump_date: str) -> tuple[str, str, dict[str, Any]]:
-    """Return the dump's kind, where that's known from, and the measurements it must have."""
+    """Return the dump's kind, where that's known from, and its manifest entry or publisher digest."""
     from ..dataset import METADATA_FILE, read_manifest
 
     directory = path.parent
     if (directory / METADATA_FILE).exists():
         for item in read_manifest(directory, verify=False)["files"]:
             if item["file"] == path.name:
-                keys = ("gz_bytes", "gz_sha256", "xml_bytes", "xml_sha256")
-                return item["kind"], "manifest", {key: item[key] for key in keys}
+                return item["kind"], "manifest", item
         raise ValueError(f"{METADATA_FILE} doesn't list {path.name}")
 
     checksums = directory / f"discogs_{dump_date}_CHECKSUM.txt"
@@ -143,7 +142,7 @@ def inspect_input(
     It's checked against subset.json beside it if there is one, else against the publisher's CHECKSUM file for its
     date if that lists it. ``ratio`` is decompressed over compressed size.
     """
-    from ..dataset import parse_name
+    from ..dataset import parse_name, verify_writer_hint
 
     dump_date, entity = parse_name(path.name)
     info = path.lstat()
@@ -160,7 +159,14 @@ def inspect_input(
             measured = _scan(source, max_gz_bytes, max_xml_bytes)
     except (OverflowError, zlib.error) as exc:
         raise ValueError(f"Invalid gzip data in {path.name}: {exc}") from exc
-    if wrong := [key for key, value in expected.items() if measured[key] != value]:
+    if compression := expected.get("compression"):
+        verify_writer_hint(
+            path, level=compression["level"], xfl=measured["members"][0]["xfl"]
+        )
+    keys = ("gz_bytes", "gz_sha256", "xml_bytes", "xml_sha256")
+    if wrong := [
+        key for key in keys if key in expected and measured[key] != expected[key]
+    ]:
         raise ValueError(f"Wrong {', '.join(wrong)} for {path.name}")
     return {
         "file": path.name,

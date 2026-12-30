@@ -121,6 +121,57 @@ class TestCut:
 
 
 class TestFetch:
+    @pytest.mark.parametrize(
+        ("xfl", "level", "basis"),
+        [
+            (2, 9, "inferred"),
+            (4, 1, "inferred"),
+            (0, 6, "fallback"),
+            (42, 6, "fallback"),
+        ],
+    )
+    def test_fetch_and_cut_match_first_member_hint(
+        self, tmp_path, monkeypatch, xfl, level, basis
+    ):
+        name = "discogs_20261001_releases.xml.gz"
+        xml = _dump()
+        first = bytearray(gzip.compress(xml[:70]))
+        first[8] = xfl
+        data = bytes(first) + gzip.compress(xml[70:], compresslevel=1)
+        source = tmp_path / name
+        source.write_bytes(data)
+        local = tmp_path / "local"
+        cut_file(source, 3, local)
+        [entry] = dataset.read_manifest(local, verify=True)["files"]
+        info = entry["compression"]
+        assert info["source_first_xfl"] == xfl
+        assert info["level_basis"] == basis
+        assert info["level"] == level
+        assert info["source_tool"] == "unknown"
+
+        class Fragmented(io.BytesIO):
+            def readinto(self, buffer):
+                return super().readinto(memoryview(buffer)[:3])
+
+        monkeypatch.setattr(
+            subset, "_open", lambda url: addinfourl(Fragmented(data), Message(), url)
+        )
+        remote = tmp_path / "remote"
+        remote.mkdir()
+        fetched = fetch(f"data/2026/{name}", "releases", 3, remote / name)
+        assert fetched["compression"] == info
+        assert fetched["downloaded_bytes"] == len(data)
+        expected = io.BytesIO()
+        with gzip.GzipFile(
+            fileobj=expected, mode="wb", mtime=0, compresslevel=level
+        ) as out:
+            out.write(_dump(records=RECORDS[:3]))
+        assert (
+            (local / name).read_bytes()
+            == (remote / name).read_bytes()
+            == expected.getvalue()
+        )
+
     @pytest.mark.parametrize("failure", ["truncated download", "rename"])
     def test_failure_leaves_no_partial_file(self, tmp_path, monkeypatch, failure):
         data = gzip.compress(_dump())
@@ -205,6 +256,81 @@ class TestCutFile:
         # No file name flag and no modification time in the gzip header.
         assert data[3:8] == bytes(5)
 
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            {"level": 2},
+            {"level": True},
+            {"level_basis": "fallback"},
+            {"source_first_xfl": 0},
+            {"source_first_xfl": 256},
+            {"zlib_version": " "},
+        ],
+    )
+    def test_rejects_contradictory_compression_provenance(
+        self, source, tmp_path, changes
+    ):
+        source.write_bytes(gzip.compress(_dump(), compresslevel=9))
+        output = tmp_path / "out"
+        cut_file(source, 3, output)
+        manifest = dataset.read_manifest(output, verify=False)
+        manifest["files"][0]["compression"].update(changes)
+        with pytest.raises(ValueError, match="Invalid subset compression"):
+            dataset.canonical_bytes(manifest)
+
+    @pytest.mark.parametrize(
+        ("actual", "claimed", "xfl"), [(6, 9, 2), (9, 1, 4), (1, 6, 0)]
+    )
+    def test_verification_checks_writer_hint_even_with_matching_hashes(
+        self, source, tmp_path, actual, claimed, xfl
+    ):
+        source.write_bytes(gzip.compress(_dump(), compresslevel=actual))
+        output = tmp_path / "out"
+        cut_file(source, 3, output)
+        manifest = dataset.read_manifest(output, verify=False)
+        manifest["files"][0]["compression"].update(
+            level=claimed,
+            level_basis="inferred" if xfl else "fallback",
+            source_first_xfl=xfl,
+        )
+        (output / dataset.METADATA_FILE).write_bytes(dataset.canonical_bytes(manifest))
+        with pytest.raises(ValueError, match=f"compression level {claimed}"):
+            dataset.read_manifest(output, verify=True)
+
+    def test_verifies_historical_fallback_and_legacy_manifest(self, tmp_path):
+        # An older writer used level 1 without a source hint. The output hint is not the source hint.
+        path = tmp_path / "discogs_20261001_releases.xml.gz"
+        xml = _dump()
+        data = gzip.compress(xml, compresslevel=1)
+        path.write_bytes(data)
+        entry = {
+            "compression": {
+                "encoder": "python-gzip",
+                "level": 1,
+                "level_basis": "fallback",
+                "method": "gzip-deflate",
+                "python_version": "3.11.0",
+                "source_first_xfl": 0,
+                "source_tool": "unknown",
+                "zlib_version": "1.2.11",
+            },
+            "entity": "releases",
+            "file": path.name,
+            "gz_bytes": len(data),
+            "gz_sha256": hashlib.sha256(data).hexdigest(),
+            "kind": "subset",
+            "records": 5,
+            "xml_bytes": len(xml),
+            "xml_sha256": hashlib.sha256(xml).hexdigest(),
+        }
+        manifest = {"dump_date": "20261001", "files": [entry], "records": 5}
+        metadata = tmp_path / dataset.METADATA_FILE
+        metadata.write_bytes(dataset.canonical_bytes(manifest))
+        assert dataset.read_manifest(tmp_path, verify=True) == manifest
+        del entry["compression"]
+        metadata.write_bytes(dataset.canonical_bytes(manifest))
+        assert dataset.read_manifest(tmp_path, verify=True) == manifest
+
     def test_never_replaces_existing_data(self, source, tmp_path):
         cut_file(source, 3, tmp_path / "a")
         existing = {p: p.read_bytes() for p in (tmp_path / "a").iterdir()}
@@ -223,6 +349,8 @@ class TestCutFile:
             (6, gzip.compress(_dump()), "only 5 records"),
             (5, gzip.compress(_dump())[:40], "cutting"),
             (1, b"not gzip", "cutting"),
+            (1, b"\x1f\x8b\x07" + gzip.compress(_dump())[3:], "cutting"),
+            (1, b"\x1f\x8b\x08\x20" + gzip.compress(_dump())[4:], "cutting"),
         ],
     )
     def test_failure_leaves_no_dataset(self, source, tmp_path, records, content, error):
