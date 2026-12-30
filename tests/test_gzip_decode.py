@@ -210,6 +210,23 @@ def test_production_qualification_checks_published_bytes_in_isolation(
         assert result["status"] == "invalid-data"
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        case
+        for case in corpus.framing_cases()
+        if case.name.startswith(("reserved-", "bad-header-crc"))
+    ],
+    ids=lambda case: case.name,
+)
+def test_production_rejects_malformed_member_headers(tmp_path, monkeypatch, case):
+    monkeypatch.delenv("DISCOGSKIT_BENCH_CGROUP", raising=False)
+    path = _write(tmp_path / "test.xml.gz", case.compressed)
+    config = {"name": "production", "workers": 4}
+    result = qualification.measure(tmp_path, config, path, 16 << 20, 75, verify=True)
+    assert result["status"] == "invalid-data", result.get("error")
+
+
 def test_g0_optional_fields_and_policy(tmp_path, monkeypatch):
     monkeypatch.delenv("DISCOGSKIT_BENCH_CGROUP", raising=False)
     config = {

@@ -62,10 +62,13 @@ def _rejecting(errors: tuple[type[Exception], ...]) -> Generator[None, None, Non
         # the same exception type as a format error. Unknowns fail closed.
         message = str(exc).lower()
         if (
-            message == "error -1 invalid deflate block found"
             # Linux rapidgzip wheels can report the underlying ISA-L error.
-            or message
-            == "failed to parse gzip/zlib header (-4: invalid gzip/zlib wrapper found)!"
+            message
+            in (
+                "error -1 invalid deflate block found",
+                "failed to parse gzip/zlib header (-4: invalid gzip/zlib wrapper found)!",
+                "failed to parse gzip/zlib header (-6: incorrect checksum found)!",
+            )
             or re.match(
                 r"\[isalinflatewrapper\]\[thread \d+\] decoding failed with error code -1: invalid deflate block found!",
                 message,
@@ -388,6 +391,7 @@ def _production(
         if isinstance(cause, ValueError) and str(cause).startswith(
             (
                 "decompression ended at byte ",
+                "invalid gzip member at byte ",
                 "too short to end with a gzip footer",
                 "the output doesn't end with a complete gzip member",
             )

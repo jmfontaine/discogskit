@@ -68,7 +68,9 @@ def requirement(case: str, valid: bool) -> str:
     """Distinguish local strictness from a malformed gzip stream."""
     if valid:
         return "valid"
-    if case in ("zero-padding", "inter-member-padding", "bad-header-crc"):
+    if case in ("zero-padding", "inter-member-padding") or case.startswith(
+        "bad-header-crc"
+    ):
         # RFC 1952 §2.3.1.2 permits skipping FHCRC. We require checking it.
         return "strict-policy"
     return "gzip-format"
@@ -96,7 +98,8 @@ class Case:
     reject: bool = True
 
 
-def cases() -> Iterator[Case]:
+def framing_cases() -> Iterator[Case]:
+    """Small streams, without generating the large native crash regression fixture."""
     data = b"<label><id>1</id></label>" * 1000
     member = gzip.compress(data, mtime=0)
     empty = gzip.compress(b"", mtime=0)
@@ -110,13 +113,12 @@ def cases() -> Iterator[Case]:
     yield Case("optional-fields", optional, data, reject=False)
     yield Case("optional-later", member + optional, twice, reject=False)
     checksum = len(optional) - len(member[10:]) - 2
-    yield Case(
-        "bad-header-crc",
-        optional[:checksum]
-        + bytes([optional[checksum] ^ 1])
-        + optional[checksum + 1 :],
-        data,
+    bad_header = (
+        optional[:checksum] + bytes([optional[checksum] ^ 1]) + optional[checksum + 1 :]
     )
+    yield Case("bad-header-crc", bad_header, data)
+    yield Case("bad-header-crc-later", member + bad_header, twice)
+    yield Case("bad-header-crc-after-empty", empty + bad_header, data)
     yield Case("empty-last-truncated", member + empty[:-1], data)
     yield Case("inter-member-padding", member + bytes(16) + member, twice)
     yield Case("not-gzip", data)
@@ -155,6 +157,10 @@ def cases() -> Iterator[Case]:
                 member * position + damaged + member * (2 - position),
                 triple,
             )
+
+
+def cases() -> Iterator[Case]:
+    yield from framing_cases()
     full = labels()
     for cut in ISAL_FAILING_CUTS:
         yield Case(f"isal-{cut}", full.compressed[:cut], full.original)

@@ -257,7 +257,10 @@ def _cache_state(
         recorded = {}
     if xml_identity["size"] and recorded.get("xml") != xml_identity:
         return _Cache.CHANGED if "xml" in recorded else _Cache.UNIDENTIFIED
-    if recorded.get("source") != _source_identity(gz_path):
+    # An older marker still proves ownership, but not that the gzip headers passed.
+    if recorded.get("gzip_headers_checked") is not True or recorded.get(
+        "source"
+    ) != _source_identity(gz_path):
         return _Cache.STALE
     return _Cache.FRESH if xml_identity["size"] else _Cache.EMPTY
 
@@ -386,7 +389,11 @@ def _decompress(
         raise
     try:
         # Of the .partial: the marker goes in before the rename, which keeps it.
-        recorded = {"source": source, "xml": _xml_identity(partial_path)}
+        recorded = {
+            "gzip_headers_checked": True,
+            "source": source,
+            "xml": _xml_identity(partial_path),
+        }
         with open(marker_path, "wb") as marker:
             marker.write(json.dumps(recorded, sort_keys=True).encode())
             marker.flush()
@@ -668,7 +675,8 @@ def _decompress_child(
             # member's header, without decoding that member.  A complete .gz
             # ends with its last member's footer, which has to match the end of
             # the output.
-            _check_last_member(gz_path, partial_path, checkpoints)
+            last_start = _last_member_start(gz_path, partial_path, checkpoints)
+            _check_headers(gz_path, last_start, checkpoints[-1][0], result)
     except Exception as exc:  # noqa: BLE001 - the parent sorts them out
         result.send(exc)
     else:
@@ -720,11 +728,10 @@ def _crc32_shift(crc: int, length: int) -> int:
     return _crc32_multiply(x2n, crc)
 
 
-def _check_last_member(
+def _last_member_start(
     gz_path: Path, partial_path: Path, checkpoints: list[tuple[int, int]]
-) -> None:
-    """Raise ``ValueError`` unless the .gz ends with the footer of a gzip member
-    whose output ends exactly where the decompressed output does.
+) -> int:
+    """Latest possible start of the last member in the decompressed output.
 
     ``checkpoints`` holds ``(offset, CRC-32 of the output before offset)``,
     ascending, from ``(0, 0)`` to the end of the output.  The footer holds the
@@ -748,47 +755,66 @@ def _check_last_member(
                 out.seek(offset)
                 prefix_crc = zlib.crc32(out.read(start - offset), prefix_crc)
         # CRC(prefix + member) = shift(CRC(prefix), len(member)) ^ CRC(member)
-        if total_crc ^ _crc32_shift(prefix_crc, size) != footer_crc:
-            continue
-        # An empty member's footer is eight zero bytes, so it matches whenever
-        # the file ends in zeros, as a header cut after a zero-filled extra
-        # field does: only accept it if an empty member is really there.
-        if size > 0 or _ends_with_empty_member(gz_path):
-            return
+        if total_crc ^ _crc32_shift(prefix_crc, size) == footer_crc:
+            # Try shortest suffix first. Even if two sizes have matching CRCs,
+            # the header check must reach at least the actual last member.
+            return start
     raise ValueError("the output doesn't end with a complete gzip member")
 
 
-# How far back from the end of the .gz to look for an empty last member.  Real
-# ones are small: a header (its extra field is at most 64 KiB, plus a file name
-# and a comment) and an empty deflate stream of a few bytes.  A valid file whose
-# empty last member is longer, which takes a huge name or comment or thousands
-# of empty deflate blocks, is rejected rather than risk publishing a truncated
-# one.  The bound also caps the cost: each candidate is parsed to the end.
-_EMPTY_MEMBER_SEARCH_BYTES = 256 * 1024
+def _check_headers(
+    gz_path: Path, last_start: int, total: int, result: Connection
+) -> None:
+    """Validate member headers at real deflate boundaries, not by searching for magic bytes.
 
-
-def _ends_with_empty_member(gz_path: Path) -> bool:
-    """Whether the .gz ends with a complete gzip member that decompresses to
-    nothing, starting within its last ``_EMPTY_MEMBER_SEARCH_BYTES``.
+    zlib checks reserved flags and optional FHCRC before returning any data.
+    Read through the first byte of the last member: for a single member this
+    costs just one byte of output. Empty members produce no bytes, so this
+    also checks any leading empty members. For an empty last member the
+    footer alone (eight zeros) proves nothing; require a clean end of stream.
     """
-    with open(gz_path, "rb") as gz:
-        gz.seek(max(0, os.fstat(gz.fileno()).st_size - _EMPTY_MEMBER_SEARCH_BYTES))
-        tail = gz.read()
-    view = memoryview(tail)
-    start = tail.rfind(b"\x1f\x8b\x08")
-    while start >= 0:
-        member = zlib.decompressobj(wbits=31)  # gzip framing
-        try:
-            # One byte of output is enough to rule a candidate out.
-            output = member.decompress(view[start:], 1)
-        except zlib.error:
-            output = None
-        if (
-            output == b""
-            and member.eof
-            and not member.unused_data
-            and not member.unconsumed_tail
-        ):
-            return True
-        start = tail.rfind(b"\x1f\x8b\x08", 0, start)
-    return False
+    decoded = progress = 0
+    pending = b""
+    with gz_path.open("rb") as source:
+        while True:
+            start = source.tell() - len(pending)
+            member = zlib.decompressobj(wbits=31)
+            while not member.eof:
+                if not pending:
+                    pending = source.read(64 * 1024)
+                    progress += len(pending)
+                try:
+                    data = member.decompress(
+                        pending, min(1024 * 1024, last_start + 1 - decoded)
+                    )
+                except zlib.error as exc:
+                    # Z_DATA_ERROR, not allocation or internal zlib failures.
+                    if not str(exc).startswith("Error -3 "):
+                        raise
+                    raise ValueError(
+                        f"invalid gzip member at byte {start}: {exc}"
+                    ) from exc
+                decoded += len(data)
+                if decoded > last_start:
+                    if decoded > total:
+                        raise ValueError(
+                            "the output doesn't end with a complete gzip member"
+                        )
+                    return
+                if not pending and not data and not member.eof:
+                    raise ValueError(
+                        f"invalid gzip member at byte {start}: truncated stream"
+                    )
+                pending = member.unconsumed_tail
+                # Count compressed bytes too: names and comments can span reads.
+                progress += len(data)
+                if progress >= 4 * 1024 * 1024:
+                    result.send(total)
+                    progress = 0
+            pending = member.unused_data
+            if not pending and not source.peek(1):
+                if decoded != total:
+                    raise ValueError(
+                        "the output doesn't end with a complete gzip member"
+                    )
+                return
