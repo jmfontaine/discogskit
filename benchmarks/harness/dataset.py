@@ -43,7 +43,7 @@ def verify_writer_hint(path: Path, *, level: int, xfl: int | None) -> None:
     """Compare the subset's first member with its recorded writer level, not the source hint."""
     if xfl != _writer_xfl(level):
         raise ValueError(
-            f"Gzip header does not match recorded compression level {level} for {path}"
+            f"Gzip header does not match recorded compression level {level} for {path.name}"
         )
 
 

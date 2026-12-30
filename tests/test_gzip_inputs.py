@@ -170,8 +170,10 @@ def _compression(level: int, source_xfl: int) -> dict[str, Any]:
 def test_rejects_wrong_writer_hint_with_matching_hashes(tmp_path, actual, claimed, xfl):
     content = gzip.compress(XML, compresslevel=actual)
     _manifest(tmp_path, compression=_compression(claimed, xfl), content=content)
-    with pytest.raises(ValueError, match=f"compression level {claimed}"):
+    with pytest.raises(ValueError, match=f"compression level {claimed}") as error:
         _inspect(tmp_path, content)
+    assert NAME in str(error.value)
+    assert str(tmp_path) not in str(error.value)
 
 
 def test_checks_the_writer_level_not_the_source_hint(tmp_path):
