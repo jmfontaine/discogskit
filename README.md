@@ -7,21 +7,23 @@ and PostgreSQL.
 
 With one command, you can convert a dump to Parquet or JSONL for analysis without a database, or load it into
 SQLite or PostgreSQL without setting up the schema yourself. We run unit and integration tests for every release.
+See [Benchmarks](#benchmarks) for a PostgreSQL comparison with custom worker counts.
 
 ### Design priorities
 
 When we have to make a tradeoff, we use this order:
 
-1. **Data integrity.** Reject invalid data rather than silently dropping or changing it. Never trade correctness
-   for speed.
-2. **Duration.** Minimize the time from starting the command to finishing the output, including database indexes.
-   See [Benchmarks](#benchmarks).
+1. **Data integrity.** Never trade correctness for speed. Reject invalid values in supported fields rather than
+   silently changing them. By default, discogskit ignores XML content it doesn't recognize. Use `--strict` to
+   report unhandled XML paths and stop the run.
+2. **Duration.** Minimize the time from starting the command to finishing the output, including decompression
+   and database indexing.
 3. **Memory.** Prefer lower memory use when it costs no time. When memory is tight, favor a slower run that
    finishes over a faster one that runs out of memory.
 4. **Disk space.** Minimize temporary storage and output size without compromising the higher priorities.
 
-Our goal is for most users to get fast results with the defaults. We expose a tuning option only when measurements
-show that users can benefit from overriding the default for their hardware or workload.
+Our goal is for most users to get fast results with the defaults. We should offer an override only when
+measurements show that it helps users with a particular workload or hardware configuration.
 
 ## Installation
 
