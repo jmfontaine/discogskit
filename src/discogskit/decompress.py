@@ -23,6 +23,9 @@ The child's stderr, where rapidgzip's native code prints, goes to a temporary
 file: the parent adds its text to the ``DecompressError`` message, and prints
 it on the current console in every other case.
 
+Before publishing the XML, zlib checks each member's header through the
+first byte of the last member, or to EOF if that member is empty.
+
 Only an XML discogskit wrote is reused or deleted.  Before that rename,
 decompression writes a ``<name>.xml.discogskit`` marker recording the source
 ``.gz`` (resolved path, size, mtime) and the XML itself (inode, size, mtime,
@@ -37,6 +40,8 @@ replaced by one of the same size and mtime isn't noticed, nor is an XML edited
 in place that keeps both.  The marker goes in before the XML and out after it,
 so a crash in between leaves a marker without an XML (decompressed again),
 never an XML without its marker.
+An older marker identifying the XML but lacking ``gzip_headers_checked``
+proves ownership, but the cache must be rebuilt before reuse.
 
 Runs on the same dump (say a ``convert`` and a ``load``) coordinate through a
 ``filelock.ReadWriteLock`` on ``<name>.xml.lock``:
@@ -193,7 +198,9 @@ class _Cache(enum.Enum):
     EMPTY = enum.auto()  # 0 bytes, with a marker for this .gz
     FOREIGN = enum.auto()  # no marker: not discogskit's
     FRESH = enum.auto()  # discogskit's, for this .gz
-    STALE = enum.auto()  # discogskit's (or 0 bytes), with a marker for another .gz
+    STALE = (
+        enum.auto()
+    )  # owned or empty, but the .gz changed or its headers weren't checked
     UNIDENTIFIED = enum.auto()  # its marker records no XML, or is damaged
 
 
@@ -257,10 +264,11 @@ def _cache_state(
         recorded = {}
     if xml_identity["size"] and recorded.get("xml") != xml_identity:
         return _Cache.CHANGED if "xml" in recorded else _Cache.UNIDENTIFIED
-    # An older marker still proves ownership, but not that the gzip headers passed.
-    if recorded.get("gzip_headers_checked") is not True or recorded.get(
-        "source"
-    ) != _source_identity(gz_path):
+    # Check the source first: a missing .gz must not cost us an older cache.
+    if (
+        recorded.get("source") != _source_identity(gz_path)
+        or recorded.get("gzip_headers_checked") is not True
+    ):
         return _Cache.STALE
     return _Cache.FRESH if xml_identity["size"] else _Cache.EMPTY
 
@@ -356,6 +364,8 @@ def _decompress(
     empty, so it's replaced.  Raises ``ForeignXmlError`` if another file is
     there by now or appears meanwhile.
     """
+    # Record the source before removing a stale cache, not after deleting it.
+    source = _source_identity(gz_path)
     # Classifying it read the marker and the .gz since: time for another file
     # to take its place.
     if _xml_identity(xml_path) not in (None, xml_identity):
@@ -369,8 +379,6 @@ def _decompress(
     marker_path.unlink(missing_ok=True)
     # Left behind by a run that died mid-decompression; never complete.
     partial_path.unlink(missing_ok=True)
-    # Taken before reading, so a .gz that changes meanwhile counts as stale.
-    source = _source_identity(gz_path)
     t0 = time.perf_counter()
     try:
         _run_decompress_child(gz_path, partial_path, workers)
@@ -613,7 +621,8 @@ def _decompress_child(
     ``_supervise_decompress_child`` starts.
 
     Sends on ``result``, for the parent's watchdog, the number of bytes
-    written so far (an ``int``) once running and after each chunk; then
+    written so far (an ``int``) once running, after each chunk and periodically
+    during header validation (when the byte count stays the same); then
     ``None`` once ``partial_path`` holds the complete output, or the exception
     that stopped it.  Stops before writing anything or after a chunk, sending
     nothing more, if the parent has died.  Its stderr goes to ``stderr_path``.

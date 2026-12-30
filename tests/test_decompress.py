@@ -1032,6 +1032,23 @@ class TestCachedXml:
         assert not xml_path.exists()
         assert not marker.exists()
 
+    def test_old_cache_survives_missing_source(self, tmp_path):
+        gz_path = _write_gz(tmp_path / "test.xml.gz")
+        xml_path = tmp_path / "test.xml"
+        _leave_cached_xml(gz_path, xml_path)
+        marker = tmp_path / "test.xml.discogskit"
+        recorded = json.loads(marker.read_bytes())
+        del recorded["gzip_headers_checked"]
+        old_marker = json.dumps(recorded).encode()
+        marker.write_bytes(old_marker)
+        gz_path.unlink()
+
+        with pytest.raises(FileNotFoundError):
+            ensure_xml(gz_path, xml_path, workers=1)
+
+        assert xml_path.read_bytes() == _XML
+        assert marker.read_bytes() == old_marker
+
     def test_own_leftover_reused(self, monkeypatch, tmp_path):
         gz_path = _write_gz(tmp_path / "test.xml.gz")
         xml_path = tmp_path / "test.xml"
