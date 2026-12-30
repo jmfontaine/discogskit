@@ -347,6 +347,27 @@ class TestPartialFile:
         assert not xml_path.exists()
         assert not partial_path.exists()
 
+    @pytest.mark.parametrize(
+        "case",
+        [
+            case
+            for case in corpus.framing_cases()
+            if case.name.startswith(("reserved-", "bad-header-crc"))
+        ],
+        ids=lambda case: case.name,
+    )
+    def test_invalid_member_header_leaves_no_xml(self, tmp_path, case):
+        gz_path = tmp_path / "test.xml.gz"
+        gz_path.write_bytes(case.compressed)
+        xml_path = tmp_path / "test.xml"
+
+        with pytest.raises(DecompressError):
+            ensure_xml(gz_path, xml_path, workers=1)
+
+        assert not xml_path.exists()
+        assert not (tmp_path / "test.xml.partial").exists()
+        assert not (tmp_path / "test.xml.discogskit").exists()
+
     def test_keyboard_interrupt_stops_child_and_removes_partial(
         self, monkeypatch, tmp_path
     ):
@@ -986,6 +1007,48 @@ class TestCachedXml:
         assert decompressed == []
         assert xml_path.read_bytes() == _XML
 
+    def test_old_cache_cannot_skip_header_checks(self, tmp_path):
+        gz_path = tmp_path / "test.xml.gz"
+        gz_path.write_bytes(
+            next(
+                c.compressed for c in corpus.framing_cases() if c.name == "reserved-40"
+            )
+        )
+        xml_path = tmp_path / "test.xml"
+        xml_path.write_bytes(_XML)
+        marker = tmp_path / "test.xml.discogskit"
+        marker.write_text(
+            json.dumps(
+                {
+                    "source": decompress._source_identity(gz_path),
+                    "xml": decompress._xml_identity(xml_path),
+                }
+            )
+        )
+
+        with pytest.raises(DecompressError):
+            ensure_xml(gz_path, xml_path, workers=1)
+
+        assert not xml_path.exists()
+        assert not marker.exists()
+
+    def test_old_cache_survives_missing_source(self, tmp_path):
+        gz_path = _write_gz(tmp_path / "test.xml.gz")
+        xml_path = tmp_path / "test.xml"
+        _leave_cached_xml(gz_path, xml_path)
+        marker = tmp_path / "test.xml.discogskit"
+        recorded = json.loads(marker.read_bytes())
+        del recorded["gzip_headers_checked"]
+        old_marker = json.dumps(recorded).encode()
+        marker.write_bytes(old_marker)
+        gz_path.unlink()
+
+        with pytest.raises(FileNotFoundError):
+            ensure_xml(gz_path, xml_path, workers=1)
+
+        assert xml_path.read_bytes() == _XML
+        assert marker.read_bytes() == old_marker
+
     def test_own_leftover_reused(self, monkeypatch, tmp_path):
         gz_path = _write_gz(tmp_path / "test.xml.gz")
         xml_path = tmp_path / "test.xml"
@@ -1118,6 +1181,21 @@ class TestDecompress:
 
         assert xml_path.exists()
         assert xml_path.read_bytes() == xml_content
+
+    @pytest.mark.parametrize("workers", [1, 4])
+    @pytest.mark.parametrize(
+        "case",
+        [case for case in corpus.framing_cases() if not case.reject],
+        ids=lambda case: case.name,
+    )
+    def test_member_headers_keep_valid_output(self, tmp_path, case, workers):
+        gz_path = tmp_path / "test.xml.gz"
+        gz_path.write_bytes(case.compressed)
+        xml_path = tmp_path / "test.xml"
+
+        ensure_xml(gz_path, xml_path, workers=workers).release(remove_xml=False)
+
+        assert xml_path.read_bytes() == case.original
 
     @pytest.mark.parametrize(
         "first",

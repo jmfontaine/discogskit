@@ -98,6 +98,7 @@ silently.
 Both commands decompress each `.xml.gz` to a `.xml` next to it, and delete the `.xml` after a successful run unless
 `--keep-xml` is set. A run that fails or is interrupted (including Ctrl+C) after decompression finished keeps the
 `.xml`, and the next run reuses it instead of decompressing again. One stopped during decompression leaves no `.xml`.
+discogskit rejects reserved flags and incorrect optional header checksums in every gzip member.
 A truncated, corrupt or non-gzip `.xml.gz` stops the run with `failed to decompress <name> (truncated, corrupt, or
 not a gzip file)`, followed by what the decompressor printed about it, if anything. Some truncated files make the
 decompressor hang instead of failing: a decompression that produces no output for 60 seconds is reported the same way.
@@ -109,7 +110,8 @@ discogskit only reuses or deletes a `.xml` it decompressed itself. Next to each 
 marker recording the `.xml.gz` it came from (path, size and modification time) and the `.xml` itself (inode, size and
 modification time), and removes the marker along with the `.xml`. A `.xml` is reused only when its marker matches both
 it and the `.xml.gz` named on the command line. When only the `.xml.gz` differs, such as for a `--keep-xml` copy from an
-older dump of the same name, or when a `.xml` with a marker is empty, it is decompressed again. Size and modification
+older dump of the same name, or when a `.xml` with a marker is empty, it is decompressed again. The first run
+after upgrading also rebuilds a recognized cache created before gzip header validation. Size and modification
 time are a freshness check, not a content check: a different `.xml.gz` with the same path, size and modification time
 would not be noticed, nor would a `.xml` edited in place that keeps its size and modification time.
 
@@ -992,9 +994,8 @@ upload results after qualification, between repetition blocks and at the end. Ru
 command again after the first machine finishes to start the second architecture.
 
 Before paying for timing runs, check `failed.production` in a local `--qualify-only` run's
-`qualification.json`. It must be empty, even if other decoders failed. With rapidgzip 0.17.0 on
-macOS ARM64, production accepted reserved flags and a bad optional header checksum in the test
-corpus. Until production passes, expect qualification results only, not speed comparisons.
+`qualification.json`. It must be empty, even if other decoders failed. Until production passes,
+expect qualification results only, not speed comparisons.
 
 Review the plan, the [templates](benchmarks/aws/templates) and the price report before using `just aws-bench run`.
 It requires a clean reviewed commit, the plan digest, explicit resource ceilings, a report covering EC2, gp3 and
