@@ -361,18 +361,28 @@ def run(
             raise ValueError("Another study is running") from exc
         if not resume:
             output.mkdir(parents=True, exist_ok=False)
-        with FileLock(output / ".lock", timeout=0):
-            return _run_locked(
-                output,
-                experiment,
-                source,
-                spec,
-                machine,
-                manifest,
-                schedule,
-                start,
-                resume,
-            )
+        try:
+            with FileLock(output / ".lock", timeout=0):
+                return _run_locked(
+                    output,
+                    experiment,
+                    source,
+                    spec,
+                    machine,
+                    manifest,
+                    schedule,
+                    start,
+                    resume,
+                )
+        finally:
+            # Preflight (including the timed database probe) can fail before the
+            # first study file is saved. Leave the path available for another run.
+            if not resume and all(
+                p.name in (".lock", "budget.json") for p in output.iterdir()
+            ):
+                (output / ".lock").unlink(missing_ok=True)
+                (output / "budget.json").unlink(missing_ok=True)
+                output.rmdir()
 
 
 def _run_locked(

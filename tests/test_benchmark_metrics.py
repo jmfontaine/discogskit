@@ -67,6 +67,15 @@ def test_log_is_bounded_and_keeps_the_end(tmp_path: Path) -> None:
     assert log.endswith("the end\n")
 
 
+def _assert_exited(pid: int) -> None:
+    # The system can reap the process even while status() is reading it.
+    try:
+        status = psutil.Process(pid).status()
+    except psutil.NoSuchProcess:
+        return
+    assert status == psutil.STATUS_ZOMBIE
+
+
 def test_timeout_kills_the_grandchildren_too(tmp_path: Path) -> None:
     pid_file = tmp_path / "grandchild.pid"
     script = f"""
@@ -80,11 +89,7 @@ time.sleep(60)
 
     assert result["status"] == "timeout"
     assert 1 <= result["wall_seconds"] < 30
-    grandchild = int(pid_file.read_text())
-    assert (
-        not psutil.pid_exists(grandchild)
-        or psutil.Process(grandchild).status() == psutil.STATUS_ZOMBIE
-    )
+    _assert_exited(int(pid_file.read_text()))
 
 
 def test_a_process_that_outlives_the_run_is_killed(tmp_path: Path) -> None:
@@ -99,11 +104,7 @@ child.returncode = 0
     result, _ = measure(tmp_path, script)
 
     assert result["status"] == "ok"
-    orphan = int(pid_file.read_text())
-    assert (
-        not psutil.pid_exists(orphan)
-        or psutil.Process(orphan).status() == psutil.STATUS_ZOMBIE
-    )
+    _assert_exited(int(pid_file.read_text()))
 
 
 @pytest.mark.parametrize(

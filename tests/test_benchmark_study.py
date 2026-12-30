@@ -305,6 +305,29 @@ experiments: [{name: defaults, targets: [sqlite]}]
     assert not summary["ranking"]
 
 
+def test_failed_database_probe_does_not_strand_the_output_directory(
+    study: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec, source, output = study
+    spec.write_text("""name: connection
+dataset: {entity: artists}
+repeats: 1
+experiments: [{name: defaults, targets: [postgresql]}]
+""")
+    monkeypatch.setenv(
+        "DISCOGSKIT_BENCH_DSN",
+        "postgresql://offline@invalid.invalid/discogskit_benchmark",
+    )
+
+    def unavailable(dsn: str) -> dict[str, Any]:
+        raise ValueError("Can't connect to the benchmark database")
+
+    monkeypatch.setattr(runner.validation, "postgres_environment", unavailable)
+    with pytest.raises(ValueError, match="Can't connect"):
+        runner.run(output, experiment=spec, source=source)
+    assert not output.exists()
+
+
 def test_inherited_database_is_never_a_benchmark_target(
     study: tuple[Path, Path, Path],
 ) -> None:
