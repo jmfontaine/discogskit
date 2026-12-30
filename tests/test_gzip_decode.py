@@ -18,6 +18,7 @@ from benchmarks.harness.gzip.decode import (
     DecoderFailure,
     InvalidData,
     OutputLimit,
+    Stream,
     decode,
     reader,
 )
@@ -144,6 +145,32 @@ def test_guarded_rapidgzip_rejects_non_gzip_framing(
     assert result["status"] == "invalid-data"
 
 
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        (
+            "Failed to parse gzip/zlib header (-4: Invalid gzip/zlib wrapper found)!",
+            InvalidData,
+        ),
+        (
+            "[IsalInflateWrapper][Thread 42] Decoding failed with error code -1: Invalid deflate block found! Already decoded 0 B.",
+            InvalidData,
+        ),
+        (
+            "[IsalInflateWrapper][Thread 42] Decoding failed with error code -1: Allocation failed!",
+            DecoderFailure,
+        ),
+        ("Failed to parse gzip/zlib header (unknown error)!", DecoderFailure),
+    ],
+)
+def test_native_format_errors_are_distinct_from_decoder_failures(message, expected):
+    def read(_size: int) -> bytes:
+        raise RuntimeError(message)
+
+    with pytest.raises(expected):
+        Stream(read, (RuntimeError,)).read(1)
+
+
 @pytest.mark.parametrize("flag", [0x20, 0x40, 0x80])
 def test_empty_prefix_cannot_hide_reserved_flags(tmp_path, flag, monkeypatch):
     monkeypatch.delenv("DISCOGSKIT_BENCH_CGROUP", raising=False)
@@ -203,6 +230,20 @@ def test_g0_optional_fields_and_policy(tmp_path, monkeypatch):
     assert corpus.requirement("reserved-later-40", False) == "gzip-format"
 
 
+def test_gnu_gzip_rejects_bad_header_checksum_and_reserved_flags(
+    tmp_path: Path,
+) -> None:
+    try:
+        executable = qualification.inventory(["gnu-gzip"])["gnu-gzip"]["executable"]
+    except ValueError as exc:
+        pytest.skip(str(exc))
+    for case in corpus.cases():
+        if case.name == "bad-header-crc" or case.name.startswith("reserved-"):
+            path = _write(tmp_path / "case.gz", case.compressed)
+            with pytest.raises(InvalidData):
+                decode("gnu-gzip", 1, path, executable, limit=1 << 20, verify=True)
+
+
 @pytest.mark.skipif(not _installed("isal"), reason="needs isal")
 def test_isal_rejects_invalid_deflate_block(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -241,6 +282,11 @@ def test_missing_input_is_not_a_rejection(tmp_path: Path, name: str) -> None:
             id="format-error",
         ),
         pytest.param("echo 'read error' >&2; exit 1", DecoderFailure, id="io-error"),
+        pytest.param(
+            "echo 'gzip: stdin: read error -- not supported' >&2; exit 1",
+            DecoderFailure,
+            id="unsupported-io",
+        ),
         pytest.param(
             "head -c 1000000 /dev/zero >&2; cat", DecoderFailure, id="stderr-flood"
         ),

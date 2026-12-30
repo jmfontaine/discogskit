@@ -987,10 +987,14 @@ just aws-bench plan gzip --account-id ACCOUNT --dataset subset=SUBSET --dataset 
 
 Use the million-release subset and a separate directory containing only the original artists dump and
 its manifest. Both must match `dump_date` in [the campaign](benchmarks/aws/campaigns/gzip.yaml)
-(`20261201`). Each Linux machine qualifies and times both inputs, without PostgreSQL. Workers upload
-results after qualification, between repetition blocks and at the end. Run the same approved command
-again after the first machine finishes to start the second architecture. Investigate any production
-failure before comparing speeds.
+(`20261201`). Each Linux machine qualifies both inputs before timing them, without PostgreSQL. Workers
+upload results after qualification, between repetition blocks and at the end. Run the same approved
+command again after the first machine finishes to start the second architecture.
+
+Before paying for timing runs, check `failed.production` in a local `--qualify-only` run's
+`qualification.json`. It must be empty, even if other decoders failed. With rapidgzip 0.17.0 on
+macOS ARM64, production accepted reserved flags and a bad optional header checksum in the test
+corpus. Until production passes, expect qualification results only, not speed comparisons.
 
 Review the plan, the [templates](benchmarks/aws/templates) and the price report before using `just aws-bench run`.
 It requires a clean reviewed commit, the plan digest, explicit resource ceilings, a report covering EC2, gp3 and

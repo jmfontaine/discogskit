@@ -85,7 +85,7 @@ def measure(
         [sys.executable, "-m", "benchmarks.harness.gzip.decode", str(request)],
         env,
         directory,
-        directory / "run.log",
+        directory / "output.log",
         timeout,
         {},
     )
@@ -191,7 +191,7 @@ def qualify(
                         failed[label][case] = verdict
                         rows[label]["error"] = (
                             result.get("error")
-                            or (directory / "run.log").read_text()[-2000:]
+                            or (directory / "output.log").read_text()[-2000:]
                         )
                         print(
                             f"G0 {label} {case}: {verdict} ({requirements[case]})",

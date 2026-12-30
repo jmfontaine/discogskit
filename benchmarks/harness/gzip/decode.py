@@ -13,6 +13,7 @@ import hashlib
 import importlib
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -62,6 +63,13 @@ def _rejecting(errors: tuple[type[Exception], ...]) -> Generator[None, None, Non
         message = str(exc).lower()
         if (
             message == "error -1 invalid deflate block found"
+            # Linux rapidgzip wheels can report the underlying ISA-L error.
+            or message
+            == "failed to parse gzip/zlib header (-4: invalid gzip/zlib wrapper found)!"
+            or re.match(
+                r"\[isalinflatewrapper\]\[thread \d+\] decoding failed with error code -1: invalid deflate block found!",
+                message,
+            )
             or message.startswith(
                 ("error -3 while decompressing", "mismatching crc32 (")
             )
@@ -214,22 +222,31 @@ def _process(command: list[str], path: Path) -> Generator[Stream, None, None]:
                 )
             if status or printed:
                 # A generic exit code, warning or I/O error is not a format rejection.
-                if status in (1, 2) and any(
-                    marker in message.lower()
-                    for marker in (
-                        "not in gzip format",
-                        "not compressed",
-                        "<stdin> unrecognized format",
-                        "stdin is encrypted -- not supported",
-                        "unexpected end of file",
-                        "invalid compressed data",
-                        "invalid compressed format",
-                        "invalid deflate",
-                        "trailing garbage ignored",
-                        "corrupted --",
-                        "reserved flags",
-                        "invalid header",
-                        "header crc error",
+                reason = message.lower()
+                if status in (1, 2) and (
+                    re.search(
+                        r"stdin: header checksum 0x[0-9a-f]+ != computed checksum 0x[0-9a-f]+",
+                        reason,
+                    )
+                    or any(
+                        marker in reason
+                        for marker in (
+                            "not in gzip format",
+                            "not compressed",
+                            "<stdin> unrecognized format",
+                            "stdin is encrypted -- not supported",
+                            "stdin has flags 0x40 -- not supported",
+                            "stdin has flags 0x80 -- not supported",
+                            "unexpected end of file",
+                            "invalid compressed data",
+                            "invalid compressed format",
+                            "invalid deflate",
+                            "trailing garbage ignored",
+                            "corrupted --",
+                            "reserved flags",
+                            "invalid header",
+                            "header crc error",
+                        )
                     )
                 ):
                     raise InvalidData(message)
