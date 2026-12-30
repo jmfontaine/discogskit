@@ -14,8 +14,8 @@ See [Benchmarks](#benchmarks) for a PostgreSQL comparison with custom worker cou
 When we have to make a tradeoff, we use this order:
 
 1. **Data integrity.** Never trade correctness for speed. Reject invalid values in supported fields rather than
-   silently changing them. By default, discogskit ignores XML content it doesn't recognize. Use `--strict` to
-   report unhandled XML paths and stop the run.
+   silently changing them. Within a record, discogskit skips unhandled XML paths by default. Use `--strict` to
+   report those paths and stop the run.
 2. **Duration.** Minimize the time from starting the command to finishing the output, including decompression
    and database indexing.
 3. **Memory.** Prefer lower memory use when it costs no time. When memory is tight, favor a slower run that
