@@ -1,0 +1,14 @@
+name: storage
+repeats: 3
+dataset: {entity: releases}
+execution: {max_runs: 12, max_seconds: 7200}
+experiments:
+  - name: defaults
+    targets: [parquet]
+  - name: throughput
+    targets: [parquet]
+    parameter: io_mib_s
+    values: [32, 64]
+  - name: reused-xml
+    targets: [parquet]
+    reuse_xml: true

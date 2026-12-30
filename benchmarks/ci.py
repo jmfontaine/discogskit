@@ -132,29 +132,11 @@ def measure(
 def _command(
     target: str, path: Path, work: Path, dsn: str
 ) -> tuple[list[str], dict[str, str]]:
-    """The discogskit command benchmarked for ``target``, with default tuning and no progress bar, and its environment.
+    """Keep the standalone CI layout while sharing the actual CLI invocation with studies."""
+    from benchmarks.harness.command import invocation
 
-    A load gets its database in ``DATABASE_URL``, never on the command line, where ``ps`` would show a DSN's password.
-    """
-    # The venv's entry point directly, not `uv run`, which would add its own startup to every run.
-    executable = str(Path(sys.executable).parent / "discogskit")
-    if target in ("jsonl", "parquet"):
-        command = [
-            executable,
-            "convert",
-            "--format",
-            target,
-            "--no-progress",
-            "--output",
-            str(work / target),
-            str(path),
-        ]
-        return command, dict(os.environ)
     database = dsn if target == "postgresql" else str(work / "discogs.db")
-    return [executable, "load", "--no-progress", str(path)], {
-        **os.environ,
-        "DATABASE_URL": database,
-    }
+    return invocation(target, [path], work / target, database)
 
 
 def _reset(target: str, work: Path, dsn: str) -> None:
@@ -388,4 +370,7 @@ def main(
 
 
 if __name__ == "__main__":
+    # The workflow runs this file directly, with benchmarks/ rather than its parent on sys.path.
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     app()

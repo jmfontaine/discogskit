@@ -1,0 +1,43 @@
+name: scaling
+seed: 42
+repeats: 3
+dataset: {entity: releases}
+execution: {max_runs: 157, max_seconds: 86400, timeout_seconds: 3600}
+experiments:
+  - name: defaults
+    targets: [jsonl, parquet, postgresql, sqlite]
+    repeats: 5
+  - name: workers
+    targets: [parquet, postgresql]
+    parameter: parse_workers
+    values: [1, '25%', '50%', '75%', '100%']
+  - name: chunks
+    targets: [parquet, postgresql]
+    parameter: chunk_mb
+    values: [32, 64, 128, 256, 512]
+  - name: queue
+    targets: [parquet, postgresql]
+    parameter: write_queue
+    values: [1, 2, 4, 8]
+  - name: writers
+    targets: [postgresql]
+    parameter: pg_write_workers
+    values: [1, 2, 4, 8]
+  - name: indexes
+    targets: [postgresql]
+    parameter: pg_index_workers
+    values: [1, 2, 4, 8]
+  - name: decompression
+    mode: diagnostic
+    targets: [parquet]
+    parameter: decompress_workers
+    values: [1, '25%', '50%', '100%']
+  - name: workers-and-chunks
+    targets: [parquet, postgresql]
+    matrix:
+      chunk_mb: [64, 128]
+      parse_workers: ['25%', '100%']
+  - name: candidate
+    targets: [jsonl, parquet, postgresql, sqlite]
+    repeats: 5
+    settings: {chunk_mb: 128}

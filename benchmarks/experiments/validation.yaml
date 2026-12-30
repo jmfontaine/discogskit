@@ -1,0 +1,11 @@
+name: validation
+repeats: 1
+dataset: {entities: [artists, labels, masters, releases]}
+execution: {deep: true, max_runs: 8, max_seconds: 43200, timeout_seconds: 7200}
+experiments:
+  - name: defaults
+    targets: [jsonl, parquet, postgresql, sqlite]
+  # Replace this hypothesis with the screening winner before validation.
+  - name: candidate
+    targets: [jsonl, parquet, postgresql, sqlite]
+    settings: {chunk_mb: 128}

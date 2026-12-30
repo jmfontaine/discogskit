@@ -1,0 +1,17 @@
+name: pilot
+seed: 42
+repeats: 3
+dataset: {entity: releases, records: 1000000}
+# A host-based default outside the available-CPU sweep adds two cases per repeat.
+execution: {cache: auto, max_runs: 42, max_seconds: 10800, timeout_seconds: 1800}
+experiments:
+  - name: defaults
+    targets: [jsonl, parquet, postgresql, sqlite]
+  - name: chunk-size
+    targets: [parquet, postgresql]
+    parameter: chunk_mb
+    values: [64, 128]
+  - name: parse-workers
+    targets: [parquet, postgresql]
+    parameter: parse_workers
+    values: ['25%', '50%', '100%']

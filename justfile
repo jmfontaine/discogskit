@@ -82,6 +82,11 @@ _version-pr branch version message body dry_run:
     trap - EXIT
     git switch main
 
+# Plan or administer disposable AWS benchmark machines
+[positional-arguments]
+aws-bench *args:
+    uv run --locked --group benchmark python -m benchmarks.aws.campaign "$@"
+
 # Run benchmarks
 bench *args:
     uv run python benchmarks/run.py {{ args }}
@@ -258,6 +263,11 @@ setup:
 # Regenerate the agent skill's command, schema and DDL references from the code
 skill-references:
     uv run python scripts/skill_references.py
+
+# Inspect, plan, run or report a performance study
+[positional-arguments]
+study *args:
+    uv run --locked --group benchmark python -m benchmarks.study "$@"
 
 # Run all tests
 test *args:

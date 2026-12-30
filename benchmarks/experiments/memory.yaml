@@ -1,0 +1,17 @@
+name: memory
+repeats: 3
+dataset: {entity: releases}
+execution: {max_runs: 36, max_seconds: 14400}
+experiments:
+  - name: defaults
+    targets: [parquet, postgresql]
+  - name: memory
+    targets: [parquet, postgresql]
+    parameter: memory_mib
+    values: [4096, 8192, 16384, 32768]
+  - name: quota
+    targets: [parquet]
+    settings: {cpu_percent: 200}
+  - name: affinity
+    targets: [parquet]
+    settings: {affinity: 2}

@@ -1,0 +1,258 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  discogskit benchmarks, one host. It runs the listed experiments, uploads the results and terminates itself.
+  Needs foundation.yaml and the campaign's guard.yaml.
+
+Parameters:
+  FoundationStack:
+    Type: String
+    Default: dkbench-foundation
+  CampaignId:
+    Type: String
+    AllowedPattern: "[a-z0-9][a-z0-9-]{0,31}"
+  WorkerName:
+    Type: String
+    AllowedPattern: "[a-z0-9][a-z0-9-]{0,39}"
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Description: Ubuntu 24.04 (noble) HVM AMI matching Architecture.
+  InstanceType:
+    Type: String
+  Architecture:
+    Type: String
+    AllowedValues: [arm64, x86_64]
+  AppKey:
+    Type: String
+    Description: inputs/<campaign>/ key of the git archive of the measured commit, as tar.gz without a prefix.
+    AllowedPattern: "inputs/[A-Za-z0-9._/-]+"
+  AppSha256:
+    Type: String
+    AllowedPattern: "[0-9a-f]{64}"
+  DatasetPrefix:
+    Type: String
+    Description: Published dataset prefix ending with the SHA-256 of its manifest.
+    AllowedPattern: "datasets/[0-9]{8}/(full|[a-z]+-[1-9][0-9]*)/[0-9a-f]{64}/"
+  Experiments:
+    Type: String
+    Description: Comma-separated names of benchmarks/experiments/NAME.yaml, run in order.
+    AllowedPattern: "[a-z0-9_-]+(,[a-z0-9_-]+)*"
+  Commit:
+    Type: String
+    AllowedPattern: "[0-9a-f]{40}"
+  DeadlineEpoch:
+    Type: String
+    AllowedPattern: "[0-9]{10}"
+  MaxRuntimeMinutes:
+    Type: Number
+    Description: The instance powers off, and so terminates, this long after boot at the latest.
+    MinValue: 15
+    MaxValue: 4320
+  RemoteDbHost:
+    Type: String
+    Default: ""
+    Description: PrivateIp output of the database stack, or empty for no remote server.
+    AllowedPattern: "[0-9.]*"
+  RemoteDbSecretArn:
+    Type: String
+    Description: Exact database secret ARN, or empty without a remote server.
+    AllowedPattern: "(arn:aws:secretsmanager:us-east-2:[0-9]{12}:secret:dkbench-[a-z0-9-]+-db-[A-Za-z0-9-]+)?"
+  RootVolumeGiB:
+    Type: Number
+    Default: 48
+  DataVolumeGiB:
+    Type: Number
+    Default: 80
+    Description: Holds PostgreSQL, the dataset, decompressed XML and outputs; full releases need several hundred GiB.
+
+Rules:
+  RemoteDatabaseComplete:
+    RuleCondition: !Not [!Equals [!Ref RemoteDbHost, ""]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref RemoteDbSecretArn, ""]]
+        AssertDescription: RemoteDbHost needs RemoteDbSecretArn.
+
+Conditions:
+  UsesServer: !Not [!Equals [!Ref RemoteDbHost, ""]]
+
+Resources:
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      Path: /discogskit-benchmark/
+      PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/discogskit-benchmark-boundary
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: benchmark-host
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:::dkbench-${AWS::AccountId}-${AWS::Region}/inputs/${CampaignId}/*
+                  - !Sub arn:${AWS::Partition}:s3:::dkbench-${AWS::AccountId}-${AWS::Region}/${DatasetPrefix}*
+              - Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:PutObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::dkbench-${AWS::AccountId}-${AWS::Region}/results/${CampaignId}/${WorkerName}/*
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:${AWS::Partition}:s3:::dkbench-${AWS::AccountId}-${AWS::Region}
+                Condition:
+                  StringLike:
+                    s3:prefix:
+                      - !Sub inputs/${CampaignId}/*
+                      - !Sub results/${CampaignId}/${WorkerName}/*
+              # Session Manager, for troubleshooting without SSH.
+              - Effect: Allow
+                Action:
+                  - ssm:UpdateInstanceInformation
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: "*"
+
+  RemoteCredentials:
+    Type: AWS::IAM::Policy
+    Condition: UsesServer
+    Properties:
+      PolicyName: read-remote-password
+      Roles: [!Ref Role]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: secretsmanager:GetSecretValue
+            Resource: !Ref RemoteDbSecretArn
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Path: /discogskit-benchmark/
+      Roles:
+        - !Ref Role
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      TagSpecifications:
+        - ResourceType: launch-template
+          Tags:
+            - Key: discogskit:purpose
+              Value: benchmark
+      LaunchTemplateData:
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs:
+              DeleteOnTermination: true
+              Encrypted: true
+              VolumeSize: !Ref RootVolumeGiB
+              VolumeType: gp3
+          - DeviceName: /dev/sdf
+            Ebs:
+              DeleteOnTermination: true
+              Encrypted: true
+              VolumeSize: !Ref DataVolumeGiB
+              VolumeType: gp3
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      IamInstanceProfile: !Ref InstanceProfile
+      ImageId: !Ref AmiId
+      InstanceInitiatedShutdownBehavior: terminate
+      InstanceType: !Ref InstanceType
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpPutResponseHopLimit: 1
+        HttpTokens: required
+      PropagateTagsToVolumeOnCreation: true
+      SecurityGroupIds:
+        - !ImportValue
+          Fn::Sub: ${FoundationStack}-ClientSecurityGroupId
+      SubnetId: !ImportValue
+        Fn::Sub: ${FoundationStack}-SubnetId
+      Tags:
+        - Key: Name
+          Value: !Sub dkbench-${CampaignId}-${WorkerName}
+        - Key: discogskit:architecture
+          Value: !Ref Architecture
+        # Imported from the guard, which the cleanup matches on, so no host exists without one.
+        - Key: discogskit:campaign
+          Value: !ImportValue
+            Fn::Sub: dkbench-guard-${CampaignId}
+        - Key: discogskit:expires
+          Value: !Ref DeadlineEpoch
+        - Key: discogskit:role
+          Value: worker
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          exec > >(tee -a /var/log/discogskit-bench.log) 2>&1
+          # The watchdog first: whatever happens next, the instance powers off, which terminates it.
+          shutdown -h +${MaxRuntimeMinutes}
+
+          (
+              umask 077
+              cat >/etc/discogskit-bench.env <<'EOF'
+          export AWS_DEFAULT_REGION=${AWS::Region}
+          BUCKET=dkbench-${AWS::AccountId}-${AWS::Region}
+          CAMPAIGN_ID=${CampaignId}
+          COMMIT=${Commit}
+          DATASET_PREFIX=${DatasetPrefix}
+          EXPERIMENTS=${Experiments}
+          MAX_RUNTIME_MINUTES=${MaxRuntimeMinutes}
+          REMOTE_HOST=${RemoteDbHost}
+          SECRET_ARN=${RemoteDbSecretArn}
+          WORKER_NAME=${WorkerName}
+          EOF
+          )
+          source /etc/discogskit-bench.env
+
+          results="s3://$BUCKET/results/$CAMPAIGN_ID/$WORKER_NAME"
+          fail() {
+              printf '{"status":"failed","stage":"fetch","failed_experiments":[],"updated":%s}\n' "$(date +%s)" |
+                  aws s3 cp - "$results/status.json" || true
+              aws s3 cp /var/log/discogskit-bench.log "$results/bootstrap.log" || true
+              shutdown -h now
+          }
+          trap fail ERR
+
+          case $(uname -m) in
+              x86_64) sha=63c906355a263ac275dad2bc812e2c22652822575b72ee521c3771a6b7c15765 ;;
+              aarch64) sha=469277ce294bcdce45e03f076c04e86ff68baf06c9df4c8240b4b37607b7154b ;;
+          esac
+          apt-get -o DPkg::Lock::Timeout=600 update -q
+          apt-get -o DPkg::Lock::Timeout=600 install -qy unzip
+          curl -fsSL --retry 5 -o /tmp/awscli.zip "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m)-2.44.10.zip"
+          echo "$sha  /tmp/awscli.zip" | sha256sum -c --quiet
+          unzip -q /tmp/awscli.zip -d /tmp
+          /tmp/aws/install
+
+          mkdir -p /opt/discogskit-bench/app
+          archive=/opt/discogskit-bench/app.tar.gz
+          aws s3 cp --only-show-errors "s3://$BUCKET/${AppKey}" "$archive"
+          echo "${AppSha256}  $archive" | sha256sum -c --quiet
+          tar -xzf "$archive" -C /opt/discogskit-bench/app
+          rm "$archive"
+          trap - ERR
+
+          # The script reports its own outcome.
+          bash /opt/discogskit-bench/app/benchmarks/aws/bootstrap.sh worker || true
+          shutdown -h now
+
+Outputs:
+  InstanceId:
+    Value: !Ref Instance

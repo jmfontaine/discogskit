@@ -1,0 +1,12 @@
+name: postgresql
+repeats: 3
+dataset: {entity: releases}
+execution: {max_runs: 12, max_seconds: 7200}
+experiments:
+  - name: local
+    targets: [postgresql]
+  - name: remote
+    targets: [postgresql]
+    remote: true
+    parameter: pg_write_workers
+    values: [1, 2, 4]
