@@ -1,0 +1,19 @@
+# G0 checks all configurations before G1. Files are separate command arguments:
+# a recompressed subset and an original publisher dump can have different manifests.
+decoders: [rapidgzip, gzip, isal, zlib-ng, gnu-gzip, pigz]
+rapidgzip_workers: [1, 2, 4, 8]
+crc_diagnostic: true
+# Disqualified references must pass every valid input and fail only by accepting malformed data.
+# They are timed and profiled but never ranked. Set false to leave them out.
+disqualified_references: true
+repeats: 3
+seed: 20261201
+execution:
+  # Two inputs, up to 18 configurations (raw and guarded at four listed
+  # counts plus the CLI default and half the effective CPUs, and six others)
+  # x (3 timed + 1 diagnostic), plus one CRC diagnostic per input.
+  max_runs: 146
+  max_seconds: 2700
+  timeout_seconds: 180
+  max_gz_mib: 1024
+  max_xml_mib: 8192

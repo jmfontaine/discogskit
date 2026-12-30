@@ -96,14 +96,18 @@ def _value(key: str, value: Any, cpus: int) -> int:
 
 
 @cache
-def defaults(target: str) -> dict[str, int]:
+def defaults(target: str, *, host_cpus: int | None = None) -> dict[str, int]:
+    """CLI defaults, projected onto the target host for an offline preview."""
     params = inspect.signature(
         cli.convert if target in ("jsonl", "parquet") else cli.load
     ).parameters
-    return {
+    settings = {
         name: params[name].default
         for name in (*COMMON, *(POSTGRES if target == "postgresql" else ()))
     }
+    if host_cpus is not None and host_cpus != cli.CPUS:
+        settings["parse_workers"] = max(1, host_cpus // 2)
+    return settings
 
 
 def _variants(experiment: dict[str, Any], cpus: int, cap: int) -> list[dict[str, int]]:
@@ -235,11 +239,8 @@ def build(
                     "Independent decompression requires diagnostic mode and fresh XML"
                 )
             for target in targets:
-                # Percentages use available CPUs; the current CLI uses host CPUs. For
-                # a preview on another machine, don't use this laptop's worker count.
-                base = defaults(target)
-                if (host_cpus or cpus) != cli.CPUS:
-                    base = {**base, "parse_workers": max(1, (host_cpus or cpus) // 2)}
+                # Percentages use available CPUs; the current CLI uses host CPUs.
+                base = defaults(target, host_cpus=host_cpus or cpus)
                 settings = base | {k: v for k, v in values.items() if k not in LIMITS}
                 limits = {k: v for k, v in values.items() if k in LIMITS}
                 case = {

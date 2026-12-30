@@ -1,7 +1,7 @@
 """The IAM policy documents of the CloudFormation templates, rendered for IAM Access Analyzer before any deployment.
 
 ``render_policies`` resolves ``Ref`` and ``Fn::Sub`` over the given stack parameters and pseudo parameters
-(``AWS::AccountId``, ``AWS::Partition``, ``AWS::Region``, ``CampaignId``, ``WorkerName``). Any other intrinsic in a
+and the worker's optional second dataset resource. Any other intrinsic in a
 policy document raises, so no policy goes unvalidated. Each result maps to one
 ``accessanalyzer validate-policy`` call.
 """
@@ -59,6 +59,18 @@ def render_policies(
     ):
         # A SafeLoader subclass: it builds plain data only.
         template = yaml.load(path.read_text(), Loader=_Loader)
+        if path.name == "worker.yaml":
+            # _resolve evaluates only this exact conditional. Refuse to validate
+            # a different policy from the one CloudFormation would deploy.
+            conditions = template.get("Conditions")
+            if not isinstance(conditions, dict) or conditions.get(
+                "UsesAdditionalDataset"
+            ) != {
+                "Fn::Not": [{"Fn::Equals": [{"Ref": "AdditionalDatasetPrefix"}, ""]}]
+            }:
+                raise ValueError(
+                    "worker.yaml: missing or unsupported UsesAdditionalDataset condition"
+                )
         for logical_id, resource in template["Resources"].items():
             name = f"{path.stem}/{logical_id}"
             properties = resource.get("Properties", {})
@@ -105,7 +117,23 @@ def render_policies(
 
 def _resolve(node: Any, parameters: Mapping[str, str]) -> Any:
     if isinstance(node, list):
-        return [_resolve(item, parameters) for item in node]
+        results = []
+        for item in node:
+            # Only support the worker's conditional list entry, not arbitrary
+            # CloudFormation expressions. An empty prefix must never become /*.
+            match item:
+                case {
+                    "Fn::If": [
+                        "UsesAdditionalDataset",
+                        resource,
+                        {"Ref": "AWS::NoValue"},
+                    ]
+                }:
+                    if not _parameter("AdditionalDatasetPrefix", parameters):
+                        continue
+                    item = resource
+            results.append(_resolve(item, parameters))
+        return results
     if not isinstance(node, dict):
         return node
     if len(node) == 1:

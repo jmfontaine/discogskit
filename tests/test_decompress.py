@@ -9,7 +9,6 @@ import io
 import json
 import multiprocessing
 import os
-import random
 import signal
 import tempfile
 import threading
@@ -21,54 +20,12 @@ import pytest
 from filelock import ReadWriteLock, Timeout
 from rich.console import Console
 
+from benchmarks.harness.gzip import corpus
 from discogskit import decompress
 from discogskit._console import using
 from discogskit.decompress import DecompressError, ForeignXmlError, ensure_xml
 
 _XML = b"<?xml version='1.0'?>\n<root>hello</root>"
-
-# A complete gzip member header whose extra field is eight zero bytes: cut
-# here, the file ends like an empty member's all-zero footer.
-_HEADER_ZERO_EXTRA = bytes.fromhex("1f8b0804000000000000") + b"\x08\x00" + bytes(8)
-
-# A gzip member header cut inside its file name ("test.xml").
-_HEADER_NAME_CUT = bytes.fromhex("1f8b0808000000000003") + b"test.x"
-
-# Where to cut _labels_gz() so rapidgzip's Linux wheels (ISA-L) fail mid-stream.
-# 0.16.0's aborted the interpreter: "The bit buffer should not contain more data
-# than have been read from the file!".  0.16.1's raise RuntimeError, as its macOS
-# wheels do.
-_ISAL_FAILING_CUTS = (88_082, 198_185, 616_578)
-
-
-@functools.cache
-def _labels_gz():
-    """A deterministic labels-like dump, about 880 KB compressed."""
-    rng = random.Random(0)
-    words = [
-        "acid",
-        "ambient",
-        "bass",
-        "blues",
-        "dub",
-        "electro",
-        "folk",
-        "funk",
-        "house",
-        "jazz",
-        "punk",
-        "soul",
-        "techno",
-    ]
-    records = [b"<labels>"]
-    for i in range(50_000):
-        name = " ".join(rng.choices(words, k=rng.randint(1, 6)))
-        records.append(
-            f"<label><id>{i}</id><name>{name}</name>"
-            f"<profile>{rng.random()}</profile></label>".encode()
-        )
-    records.append(b"</labels>")
-    return gzip.compress(b"\n".join(records), mtime=0)
 
 
 def _write_gz(path, content=_XML):
@@ -521,7 +478,7 @@ class TestPartialFile:
 
     def test_truncated_gz_raises_decompress_error(self, tmp_path):
         gz_path = tmp_path / "test.xml.gz"
-        gz_path.write_bytes(gzip.compress(_XML * 1000)[:-20])
+        gz_path.write_bytes(corpus.truncations()["payload_cut"])
         xml_path = tmp_path / "test.xml"
 
         with pytest.raises(
@@ -533,10 +490,10 @@ class TestPartialFile:
         assert not xml_path.exists()
         assert not (tmp_path / "test.xml.partial").exists()
 
-    @pytest.mark.parametrize("cut", _ISAL_FAILING_CUTS)
+    @pytest.mark.parametrize("cut", corpus.ISAL_FAILING_CUTS)
     def test_truncated_isal_cut_raises_decompress_error(self, tmp_path, cut):
         gz_path = tmp_path / "test.xml.gz"
-        gz_path.write_bytes(_labels_gz()[:cut])
+        gz_path.write_bytes(corpus.labels().compressed[:cut])
         xml_path = tmp_path / "test.xml"
 
         with pytest.raises(
@@ -550,12 +507,6 @@ class TestPartialFile:
     @pytest.mark.parametrize(
         "cut",
         [
-            lambda gz: gz[:10],
-            lambda gz: gz + gz[:-20],
-            lambda gz: gz + gz[:10],
-            lambda gz: gz + _HEADER_ZERO_EXTRA,
-        ],
-        ids=[
             "header_only",
             "second_member_cut",
             "second_member_header_only",
@@ -567,7 +518,7 @@ class TestPartialFile:
         wheels), so only discogskit's own checks catch them.
         """
         gz_path = tmp_path / "test.xml.gz"
-        gz_path.write_bytes(cut(gzip.compress(_XML * 1000)))
+        gz_path.write_bytes(corpus.truncations()[cut])
         xml_path = tmp_path / "test.xml"
 
         with pytest.raises(
@@ -580,7 +531,7 @@ class TestPartialFile:
 
     @pytest.mark.parametrize(
         "tail",
-        [gzip.compress(_XML)[:10], _HEADER_ZERO_EXTRA],
+        [gzip.compress(_XML)[:10], corpus.HEADER_ZERO_EXTRA],
         ids=["header", "header_ending_in_zeros"],
     )
     def test_unfinished_last_member_raises_decompress_error(
@@ -817,7 +768,7 @@ class TestNativeFailures:
     def test_rapidgzip_hang_raises_decompress_error(self, monkeypatch, tmp_path):
         """rapidgzip's Linux wheels hang on a later member cut in its file name."""
         gz_path = tmp_path / "test.xml.gz"
-        gz_path.write_bytes(gzip.compress(_XML * 1000) + _HEADER_NAME_CUT)
+        gz_path.write_bytes(corpus.truncations()["second_member_name_cut"])
         xml_path = tmp_path / "test.xml"
         monkeypatch.setattr(decompress, "_STALL_TIMEOUT", 1)
 
