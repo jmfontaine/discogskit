@@ -254,6 +254,7 @@ class _Sampler:
                                 "cpu_user_seconds": cpu.user,
                                 "name": process.name(),
                                 "pid": process.pid,
+                                "threads": process.num_threads(),
                                 **usage,
                             }
                         )

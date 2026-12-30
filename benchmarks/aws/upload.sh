@@ -10,6 +10,7 @@ exec aws s3 sync --only-show-errors --no-follow-symlinks \
     --exclude '*' \
     --include budget.json --include campaign.json --include dataset.json --include environment.json --include plan.json \
     --include summary.json --include summary.md \
+    --include inputs.json --include qualification.json --include screen.json \
     --include 'runs/*/output.log' --include 'runs/*/result.json' \
     --exclude '*/study-*' \
     "${1:?output directory}" "${DKBENCH_RESULTS_URI:?}/$(basename "$1")"

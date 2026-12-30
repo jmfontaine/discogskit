@@ -5,7 +5,7 @@
 # fails or a worker finishes, shuts the instance down, which terminates it.
 #
 # The data volume holds PostgreSQL's cluster and DATA: the dataset, the harness's output and temporary files (the
-# decompressed XML alone outgrows the root volume) and the telemetry.
+# decompressed XML alone outgrows the root volume) and the telemetry. A gzip screen host gets no PostgreSQL.
 #
 # Nothing secret reaches the logs, which are uploaded to S3: don't add `set -x`.
 
@@ -94,16 +94,17 @@ mount_data_volume() {
     local disk
     disk=$(data_disk)
     mkfs.ext4 -q -m 0 "$disk"
-    mkdir -p "$VOLUME" /var/lib/postgresql
+    mkdir -p "$VOLUME"
     mount -o noatime "$disk" "$VOLUME"
-    mkdir -p "$VOLUME/postgresql" "$DATA/telemetry"
-    mount --bind "$VOLUME/postgresql" /var/lib/postgresql
+    mkdir -p "$DATA/telemetry"
 }
 
 # PostgreSQL 18 from apt.postgresql.org, its cluster on the data volume.
 install_postgres() {
     local conf=/etc/postgresql/18/main/conf.d/discogskit.conf
     mount_data_volume
+    mkdir -p "$VOLUME/postgresql" /var/lib/postgresql
+    mount --bind "$VOLUME/postgresql" /var/lib/postgresql
     apt_install postgresql-common
     /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
     apt_install postgresql-18
@@ -196,16 +197,46 @@ run_experiment() {
         run "$@"
 }
 
-worker() {
-    local name ok output seconds_left password
-    local -a experiments
-    remote_dsn=""
+# Download each pinned manifest beside its own dumps. Validate names before
+# downloading as root. The harness verifies every hash before timing.
+fetch_dataset() {
+    local prefix=${1%/} destination=$2 files file
+    mkdir -p "$destination"
+    aws s3 cp --only-show-errors "s3://$BUCKET/$prefix/subset.json" "$destination/subset.json"
+    printf '%s  %s\n' "${prefix##*/}" "$destination/subset.json" | sha256sum -c --quiet
+    files=$(cd "$APP" && .venv/bin/python -c '
+from pathlib import Path
+import sys
+from benchmarks.harness.dataset import read_manifest
+for item in read_manifest(Path(sys.argv[1]), verify=False)["files"]:
+    print(item["file"])
+' "$destination")
+    for file in $files; do
+        aws s3 cp --only-show-errors "s3://$BUCKET/$prefix/$file" "$destination/$file"
+        inputs+=("$destination/$file")
+    done
+}
 
-    stage=postgres
-    report running
-    install_postgres
-    psql_admin -c "CREATE ROLE bench LOGIN"
-    create_database
+worker() {
+    local name ok output seconds_left password gzip_screen=false
+    local -a experiments groups=(--group benchmark) inputs=() study
+    remote_dsn=""
+    [[ $EXPERIMENTS != gzip-decode ]] || gzip_screen=true
+
+    if $gzip_screen; then
+        stage=scratch
+        report running
+        mount_data_volume
+        # The screen compares with GNU gzip, which Ubuntu's gzip is, and pigz.
+        apt_install pigz
+        groups+=(--group gzip-screen)
+    else
+        stage=postgres
+        report running
+        install_postgres
+        psql_admin -c "CREATE ROLE bench LOGIN"
+        create_database
+    fi
     start_telemetry
 
     stage=python
@@ -214,28 +245,18 @@ worker() {
     (
         cd "$APP"
         UV_CACHE_DIR=/var/cache/uv UV_PYTHON_INSTALL_DIR=/opt/discogskit-bench/python UV_PYTHON_PREFERENCE=only-managed \
-            uv sync --locked --no-dev --group benchmark --python 3.13 --compile-bytecode
+            uv sync --locked --no-dev "${groups[@]}" --python 3.13 --compile-bytecode
     )
     chmod +x "$APP/benchmarks/aws/upload.sh"
 
     stage=dataset
     report running
-    mkdir -p "$DATA/dataset" "$DATA/results" "$DATA/tmp"
+    mkdir -p "$DATA/results" "$DATA/tmp"
     useradd --system --user-group --create-home --home-dir "$DATA/home" --shell /usr/sbin/nologin bench
-    local prefix=${DATASET_PREFIX%/} files file
-    aws s3 cp --only-show-errors "s3://$BUCKET/$prefix/subset.json" "$DATA/dataset/subset.json"
-    printf '%s  %s\n' "${prefix##*/}" "$DATA/dataset/subset.json" | sha256sum -c --quiet
-    # Validate names before downloading as root. The harness verifies every hash before timing.
-    files=$(cd "$APP" && .venv/bin/python -c '
-from pathlib import Path
-import sys
-from benchmarks.harness.dataset import read_manifest
-for item in read_manifest(Path(sys.argv[1]), verify=False)["files"]:
-    print(item["file"])
-' "$DATA/dataset")
-    for file in $files; do
-        aws s3 cp --only-show-errors "s3://$BUCKET/$prefix/$file" "$DATA/dataset/$file"
-    done
+    fetch_dataset "$DATASET_PREFIX" "$DATA/dataset"
+    if $gzip_screen; then
+        fetch_dataset "${ADDITIONAL_DATASET_PREFIX:?missing full dataset}" "$DATA/full"
+    fi
     # Input and code stay root-owned. In particular, root invokes upload.sh after the unit exits.
     chown bench:bench "$DATA/results" "$DATA/tmp"
     echo "bench ALL=(root) NOPASSWD: /usr/bin/tee /proc/sys/vm/drop_caches" >/etc/sudoers.d/discogskit-bench
@@ -268,8 +289,14 @@ for item in read_manifest(Path(sys.argv[1]), verify=False)["files"]:
         fi
         output=$DATA/results/$name
         ok=true
-        run_experiment "$seconds_left" "$APP/.venv/bin/python" -m benchmarks.study run \
-            "benchmarks/experiments/$name.yaml" --dataset "$DATA/dataset" --output "$output" || ok=false
+        if $gzip_screen; then
+            # The dumps the manifest lists, which the screen checks against the subset.json beside them.
+            study=(gzip "benchmarks/experiments/$name.yaml" "${inputs[@]}")
+        else
+            study=(run "benchmarks/experiments/$name.yaml" --dataset "$DATA/dataset")
+        fi
+        run_experiment "$seconds_left" "$APP/.venv/bin/python" -m benchmarks.study "${study[@]}" \
+            --output "$output" || ok=false
         # Between experiments, so outside any timed run.
         if [[ -d $output ]]; then
             DKBENCH_RESULTS_URI=$RESULTS_URI "$APP/benchmarks/aws/upload.sh" "$output" || ok=false

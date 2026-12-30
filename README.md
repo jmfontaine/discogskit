@@ -873,6 +873,69 @@ allows dropping the host's page cache and issuing a PostgreSQL checkpoint. The m
 controls require a delegated cgroup v2 directory in `DISCOGSKIT_BENCH_CGROUP`. The rankings exclude diagnostic
 runs, imposed limits, remote servers, reused XML and configurations with missing or unsuccessful repetitions.
 
+#### Screening gzip decoders
+
+Run the [decoder screen](benchmarks/experiments/gzip-decode.yaml) in a separate environment, with GNU gzip
+(`ggzip` or `gzip`) and `pigz` on `PATH`. Apple's `gzip` is not GNU gzip. The `gzip-screen` dependency group
+adds `isal` and `zlib-ng` for this experiment only.
+
+```shell
+UV_PROJECT_ENVIRONMENT=.venv-gzip uv run --locked --group gzip-screen python -m benchmarks.study gzip \
+  benchmarks/experiments/gzip-decode.yaml \
+  SUBSET/discogs_20261201_releases.xml.gz ORIGINAL/discogs_20261201_artists.xml.gz \
+  --output NEW_RESULTS
+```
+
+Supply one to four files, each beside its `subset.json` or the publisher's `discogs_YYYYMMDD_CHECKSUM.txt`.
+The screen checks the compressed and decompressed bytes, not the XML schema or record
+count. `inputs.json` records hashes, sizes and gzip member boundaries. `screen.json` records the machine,
+software, experiment and resolved decoder configurations.
+
+G0 checks each decoder and discogskit's production decompression in separate processes against each
+supplied file and valid, corrupt and truncated streams. Both single and concatenated streams cross 4 GiB
+after decompression. Only the production check writes XML. It verifies the published file's size and SHA-256
+in a fresh temporary directory and checks for partial or published files after a rejection. Allow space
+for the larger of 4,097 MiB and the largest decompressed input, plus 512 MiB of scratch space. This does
+not test crash recovery or cache reuse. `--qualify-only` stops here.
+
+Only an explicit format rejection passes a malformed-input case. A crash, timeout, output limit or ambiguous
+error does not. `qualification.json` distinguishes format errors, such as reserved flags in any member,
+from strict policy checks, such as accepting zero padding or ignoring a bad optional header checksum.
+For each case, `fixtures` records the compressed size and SHA-256, the expected action and the original
+XML size and SHA-256 when known. Compare those with the actual output in `cases` to distinguish an
+accepted header error from missing or changed bytes. Matching bytes never excuse a required rejection.
+`--qualify-only` exits nonzero if any configuration fails. A production failure blocks all G1 timings.
+A complete screen can succeed with disqualified decoders, but not with an adapter failure, no eligible
+decoders or incomplete measurements.
+
+`rapidgzip-raw` measures the library alone. `rapidgzip-guarded` adds header, compressed consumption and
+output CRC and length checks. If the last footer does not describe the whole output or a bounded read
+cannot confirm that the first member produces data, the guarded adapter checks the members with a second
+streaming pass. That time counts. Neither adapter runs the production
+XML-backed footer check. The `-crc` diagnostic isolates checkpoint bookkeeping on the raw decoder.
+
+G1 randomizes the order within each repetition, then runs one diagnostic block with detailed process
+sampling. Only configurations that passed G0 enter the standard comparisons. With
+`disqualified_references: true`, decoders whose only failures were accepting malformed input get the
+same unprofiled repetitions on verified inputs. Their paired comparisons appear separately under
+`references` in `summary.json`. They are not eligible for ranking. The CRC control is diagnostic only.
+
+`plan.json` gives the order, `runs/` the measurements and `summary.json` the comparisons and separate
+diagnostics. Each run warms the input before launching a fresh process. Physical reads above 1% of the
+compressed size or 1 MiB, whichever is larger, invalidate a run. Missing or sampled counters cannot confirm
+residency and are labeled `unverified`. `wall_seconds` includes startup. `mib_per_second` uses decoded bytes
+and decoder time, excluding imports.
+
+Compare decoder times within the same input and repetition against guarded rapidgzip at the CLI's default
+`--parse-workers` count. Production qualification uses that same count. If affinity or a CPU quota limits
+the machine, the screen also measures half the available CPU count (at least one worker) when it differs
+from the default. Both counts are included even if the worker list omits them, and all runs count against
+`max_runs`. The summary reports the range, median absolute deviation, median paired
+speedup and wins. A direction needs at least three complete pairs, a majority of wins or losses and a median
+time difference of at least 5% that exceeds the median absolute deviation of the paired fractions. Otherwise,
+or without the baseline, the comparison is inconclusive. These are screening rules, not a significance test
+or a prediction of conversion time. Use a new directory to rerun a screen.
+
 #### Reusable datasets
 
 Cut the pilot input locally, without changing the original dump:
@@ -915,6 +978,19 @@ dataset matching that manifest. It does not upload dumps. For the full study, us
 subset for screening and `--dataset full=DIR` for all four complete dumps from a different date. Pass
 `--pricing-report FILE` to compare the planned usage with a priced AWS Pricing Calculator JSON report.
 The ceilings apply to one pass, not retries, and are not a spending cap.
+
+For the gzip screen, plan both datasets together:
+
+```shell
+just aws-bench plan gzip --account-id ACCOUNT --dataset subset=SUBSET --dataset full=ARTISTS
+```
+
+Use the million-release subset and a separate directory containing only the original artists dump and
+its manifest. Both must match `dump_date` in [the campaign](benchmarks/aws/campaigns/gzip.yaml)
+(`20261201`). Each Linux machine qualifies and times both inputs, without PostgreSQL. Workers upload
+results after qualification, between repetition blocks and at the end. Run the same approved command
+again after the first machine finishes to start the second architecture. Investigate any production
+failure before comparing speeds.
 
 Review the plan, the [templates](benchmarks/aws/templates) and the price report before using `just aws-bench run`.
 It requires a clean reviewed commit, the plan digest, explicit resource ceilings, a report covering EC2, gp3 and

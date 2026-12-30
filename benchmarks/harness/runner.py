@@ -38,7 +38,12 @@ def _revision() -> dict[str, str]:
         ).strip()
     # A local study may include uncommitted work. Hash what will actually run, not just HEAD.
     digest = hashlib.sha256()
-    for directory in ("src/discogskit", "benchmarks", "benchmarks/harness"):
+    for directory in (
+        "src/discogskit",
+        "benchmarks",
+        "benchmarks/harness",
+        "benchmarks/harness/gzip",
+    ):
         pattern = "**/*.py" if directory.startswith("src/") else "*.py"
         for path in sorted((ROOT / directory).glob(pattern)):
             digest.update(str(path.relative_to(ROOT)).encode())
@@ -322,6 +327,17 @@ def _execute(
     return success
 
 
+@contextmanager
+def checkout_lock() -> Generator[None, None, None]:
+    """Keep studies in this checkout from contending even with distinct output paths."""
+    with Path(__file__).open() as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise ValueError("Another study is running") from exc
+        yield
+
+
 def run(
     output: Path, *, experiment: Path | None = None, source: Path | None = None
 ) -> bool:
@@ -353,12 +369,7 @@ def run(
             "DISCOGSKIT_BENCH_CGROUP"
         ):
             raise ValueError("Resource limits require DISCOGSKIT_BENCH_CGROUP")
-    # Keep studies in this checkout from contending even with distinct output paths.
-    with Path(__file__).open() as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise ValueError("Another study is running") from exc
+    with checkout_lock():
         if not resume:
             output.mkdir(parents=True, exist_ok=False)
         try:

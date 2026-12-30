@@ -27,6 +27,7 @@ import yaml
 
 from ..harness import dataset as harness_dataset
 from ..harness import plan as harness_plan
+from ..harness.gzip import screen as gzip_screen
 from . import policies, store, transfer
 from .store import Dataset
 
@@ -35,6 +36,8 @@ ROOT = HERE.parents[1]
 REGION = "us-east-2"
 TAG = "discogskit:campaign"
 PURPOSE_TAG = "discogskit:purpose"
+# The one experiment that isn't a study plan; bootstrap.sh tells it apart by this name too.
+GZIP_EXPERIMENT = "gzip-decode"
 FOUNDATION_STACK = "dkbench-foundation"
 UBUNTU_OWNER = "099720109477"  # Canonical
 
@@ -83,6 +86,7 @@ _CREATE_REJECTION = re.compile(
 class Assignment:
     """One measured machine, with its optional database server."""
 
+    additional_dataset: str | None
     dataset: str
     experiments: tuple[str, ...]
     id: str
@@ -95,6 +99,14 @@ class Assignment:
     @property
     def architecture(self) -> str:
         return INSTANCES[self.instance_type][0]
+
+    @property
+    def datasets(self) -> tuple[str, ...]:
+        return (
+            (self.dataset, self.additional_dataset)
+            if self.additional_dataset
+            else (self.dataset,)
+        )
 
     @property
     def machine_hours(self) -> float:
@@ -237,8 +249,8 @@ def _results(campaign_id: str) -> str:
 
 
 def load_config(name: str) -> dict[str, Any]:
-    if name not in ("pilot", "full"):
-        raise CampaignError(f"unknown campaign {name!r}; expected pilot or full")
+    if name not in ("gzip", "pilot", "full"):
+        raise CampaignError(f"unknown campaign {name!r}; expected gzip, pilot or full")
     return yaml.safe_load((HERE / "campaigns" / f"{name}.yaml").read_text())
 
 
@@ -254,6 +266,7 @@ def assignments(config: dict[str, Any], *, server: bool) -> list[Assignment]:
                 )
             found.append(
                 Assignment(
+                    additional_dataset=settings.get("additional_dataset"),
                     dataset=settings["dataset"],
                     # The postgresql experiment has runs against the remote server, and can't run without one.
                     experiments=tuple(
@@ -283,25 +296,67 @@ def load_dataset(directory: Path) -> Dataset:
     return Dataset(harness_dataset.read_manifest(directory, verify=False))
 
 
-def harness_bounds(assignment: Assignment, dataset: Dataset) -> dict[str, Any]:
+def harness_bounds(
+    assignment: Assignment, datasets: dict[str, Dataset]
+) -> dict[str, Any]:
     """The runs and time cap the harness sets; it rejects a dataset that lacks what an experiment measures."""
     runs = seconds = 0
     warnings = set()
+    cpus = INSTANCES[assignment.instance_type][1]
     for experiment in assignment.experiments:
         spec = harness_plan.load(
             ROOT / "benchmarks" / "experiments" / f"{experiment}.yaml"
         )
-        built = harness_plan.build(
-            spec, INSTANCES[assignment.instance_type][1], dataset.manifest
-        )
-        runs += len(built["runs"])
-        warnings.update(built["warnings"])
-        seconds += built["execution"]["max_seconds"]
+        if experiment == GZIP_EXPERIMENT:
+            files = [
+                f
+                for name in assignment.datasets
+                for f in datasets[name].manifest["files"]
+            ]
+            configs = gzip_screen._configurations(
+                spec,
+                cpus,
+                len(files),
+                production_workers=harness_plan.defaults("parquet", host_cpus=cpus)[
+                    "parse_workers"
+                ],
+            )
+            limits = spec["execution"]
+            for f in files:
+                for size, limit in (
+                    ("gz_bytes", "max_gz_mib"),
+                    ("xml_bytes", "max_xml_mib"),
+                ):
+                    if f[size] > limits[limit] << 20:
+                        raise CampaignError(
+                            f"{f['file']} exceeds the screen's {limit} of {limits[limit]}"
+                        )
+            runs += gzip_screen.max_runs(spec, configs, len(files))
+            seconds += limits["max_seconds"]
+        else:
+            built = harness_plan.build(
+                spec, cpus, datasets[assignment.dataset].manifest
+            )
+            runs += len(built["runs"])
+            warnings.update(built["warnings"])
+            seconds += built["execution"]["max_seconds"]
     if seconds > (assignment.max_runtime_minutes - HOST_SETUP_MINUTES) * 60:
         raise CampaignError(
             f"{assignment.id}: the harness may run {seconds} s, too long for a {assignment.max_runtime_minutes}-minute limit"
         )
     return {"harness_max_seconds": seconds, "runs": runs, "warnings": sorted(warnings)}
+
+
+def _check_gzip_dataset(kind: str, manifest: dict[str, Any], dump_date: str) -> None:
+    entity = "releases" if kind == "subset" else "artists"
+    if (
+        [f["entity"] for f in manifest["files"]] != [entity]
+        or manifest["dump_date"] != dump_date
+        or (kind == "subset" and manifest["records"] != 1_000_000)
+    ):
+        raise CampaignError(
+            f"gzip needs 1,000,000 releases in subset=DIR and only the artists dump in full=DIR, both dated {dump_date}"
+        )
 
 
 def _git(*args: str) -> str:
@@ -325,20 +380,22 @@ def build_plan(
     every = assignments(config, server=server)
     if phase is not None and phase not in config["phases"]:
         raise CampaignError(f"{name} has no phase {phase!r}")
-    needed = {a.dataset for a in every}
+    needed = {key for a in every for key in a.datasets}
     if set(dataset_dirs) != needed:
         raise CampaignError(f"{name} needs exactly the datasets {sorted(needed)}")
     datasets = {key: load_dataset(path) for key, path in sorted(dataset_dirs.items())}
     for key, item in datasets.items():
         if item.manifest["files"][0]["kind"] != key:
             raise CampaignError(f"{key} requires a {key} dataset")
+        if name == "gzip":
+            _check_gzip_dataset(key, item.manifest, config["dump_date"])
     if (
         name == "full"
         and datasets["full"].manifest["dump_date"]
         == datasets["subset"].manifest["dump_date"]
     ):
         raise CampaignError("Validation must use a different dump date from screening")
-    bounds = {a.id: harness_bounds(a, datasets[a.dataset]) for a in every}
+    bounds = {a.id: harness_bounds(a, datasets) for a in every}
     commit = _git("rev-parse", "HEAD")
     # Approve the exact bytes, not a digest supplied by the S3 object being checked.
     with tempfile.TemporaryDirectory() as tmp:
@@ -561,6 +618,15 @@ class Aws:
         self.call("cloudformation", "wait", state, "--stack-name", name)
 
 
+def _dataset_parameters(plan: Plan, assignment: Assignment) -> dict[str, str]:
+    return {
+        "AdditionalDatasetPrefix": plan.datasets[assignment.additional_dataset].prefix
+        if assignment.additional_dataset
+        else "",
+        "DatasetPrefix": plan.datasets[assignment.dataset].prefix,
+    }
+
+
 def validate_policies(aws: Aws, plan: Plan | None) -> None:
     """Validate the shared bucket alone at creation, or every policy before a launch."""
     common = {
@@ -580,8 +646,8 @@ def validate_policies(aws: Aws, plan: Plan | None) -> None:
             policies.render_policies(
                 {
                     **common,
+                    **_dataset_parameters(plan, assignment),
                     "CampaignId": plan.campaign_id,
-                    "DatasetPrefix": plan.datasets[assignment.dataset].prefix,
                     "WorkerName": assignment.id,
                     "RemoteDbSecretArn": secret,
                     "Secret": secret,
@@ -660,8 +726,8 @@ def worker_parameters(
     return _machine_parameters(
         plan, assignment, assignment.instance_type, assignment.max_runtime_minutes
     ) | {
+        **_dataset_parameters(plan, assignment),
         "Commit": plan.identity["commit"],
-        "DatasetPrefix": plan.datasets[assignment.dataset].prefix,
         "Experiments": ",".join(assignment.experiments),
         "RemoteDbHost": database.get("PrivateIp", ""),
         "RemoteDbSecretArn": database.get("SecretArn", ""),
@@ -726,7 +792,7 @@ def _upload_inputs(aws: Aws, plan: Plan, launching: Sequence[Assignment]) -> Non
         aws.put_json(prefix + "campaign.json", plan.identity)
     elif identity != plan.identity:
         raise CampaignError(f"{plan.campaign_id} was staged with another identity")
-    for name in sorted({a.dataset for a in launching}):
+    for name in sorted({key for a in launching for key in a.datasets}):
         plan.datasets[name].verify(aws)
     with tempfile.TemporaryDirectory() as tmp:
         archive = Path(tmp) / "app.tar.gz"
@@ -1083,7 +1149,7 @@ app = typer.Typer(
     help="Run the performance study on disposable AWS machines.",
 )
 
-Name = Annotated[str, typer.Argument(help="pilot or full.")]
+Name = Annotated[str, typer.Argument(help="gzip, pilot or full.")]
 AccountId = Annotated[str, typer.Option(help="The sandbox account id.")]
 CampaignId = Annotated[str, typer.Option(help="The id that plan and run print.")]
 Datasets = Annotated[
@@ -1112,10 +1178,13 @@ def _plan(
     pairs = [item.partition("=") for item in dataset]
     if any(not (key and value) for key, _, value in pairs):
         raise CampaignError("--dataset takes NAME=DIR")
+    dataset_dirs = {key: Path(value) for key, _, value in pairs}
+    if len(dataset_dirs) != len(pairs):
+        raise CampaignError("--dataset takes each NAME once")
     return build_plan(
         name,
         account_id=account_id,
-        dataset_dirs={key: Path(value) for key, _, value in pairs},
+        dataset_dirs=dataset_dirs,
         phase=phase,
         server=server,
     )

@@ -23,6 +23,19 @@ def main() -> int:
     commands.add_parser(
         "index", help="Index full dumps from one date without replacing a manifest"
     ).add_argument("directory", type=Path)
+    screen = commands.add_parser(
+        "gzip", help="Qualify gzip decoders and measure warmed-input decoding"
+    )
+    screen.add_argument("experiment", type=Path)
+    screen.add_argument(
+        "inputs", nargs="+", type=Path, help="Verified Discogs .xml.gz files"
+    )
+    screen.add_argument(
+        "--output", required=True, type=Path, help="New results directory"
+    )
+    screen.add_argument(
+        "--qualify-only", action="store_true", help="Stop after integrity checks"
+    )
     for command in ("plan", "run"):
         sub = commands.add_parser(
             command,
@@ -56,6 +69,17 @@ def main() -> int:
                     environment.discover(Path.cwd())
                     | {"defaults": {k: plan.defaults(k) for k in plan.TARGETS}},
                     indent=2,
+                )
+            )
+        elif args.command == "gzip":
+            from .harness.gzip.screen import screen_decoders
+
+            return int(
+                not screen_decoders(
+                    args.experiment,
+                    args.inputs,
+                    args.output,
+                    qualify_only=args.qualify_only,
                 )
             )
         elif args.command == "index":
