@@ -243,25 +243,25 @@ def build(
                 settings = base | {k: v for k, v in values.items() if k not in LIMITS}
                 limits = {k: v for k, v in values.items() if k in LIMITS}
                 case = {
-                    "target": target,
-                    "mode": mode,
-                    "settings": settings,
                     "limits": limits,
-                    "reuse_xml": reuse,
+                    "mode": mode,
                     "remote": remote,
+                    "reuse_xml": reuse,
+                    "settings": settings,
+                    "target": target,
                 }
                 key = json.dumps(case, sort_keys=True)
                 if key in cases:
                     cases[key]["repeats"] = max(cases[key]["repeats"], count)
                     continue
                 case.update(
-                    name=label,
-                    repeats=count,
                     baseline=not limits
                     and settings == base
                     and not reuse
                     and not remote
                     and mode == "standard",
+                    name=label,
+                    repeats=count,
                 )
                 cases[key] = case
                 if len(cases) > cap:
@@ -285,10 +285,10 @@ def build(
         for case in block:
             runs.append({**case, "repeat": repeat, "id": f"{len(runs) + 1:06d}"})
     return {
-        "name": name,
-        "seed": seed,
         "entities": entities,
         "execution": execution,
+        "name": name,
         "runs": runs,
+        "seed": seed,
         "warnings": sorted(warnings),
     }

@@ -75,8 +75,6 @@ def discover(work: Path) -> dict[str, Any]:
         )
     return {
         "affinity": affinity,
-        "python_build": " ".join(platform.python_build()),
-        "virtualization": virtualization,
         "available_bytes": available,
         "cpu_model": cpu_model,
         "cpu_quota": quota,
@@ -91,11 +89,13 @@ def discover(work: Path) -> dict[str, Any]:
         "memory_total_bytes": memory.total,
         "os": platform.system(),
         "platform": sys.platform,
+        "python_build": " ".join(platform.python_build()),
         # GitHub-hosted runners set these; None elsewhere.
         "runner_image": os.environ.get("ImageOS"),
         "runner_image_version": os.environ.get("ImageVersion"),
         "storage": storage,
         "versions": _versions(),
+        "virtualization": virtualization,
     }
 
 

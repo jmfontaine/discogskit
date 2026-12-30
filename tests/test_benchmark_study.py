@@ -258,6 +258,53 @@ def test_abrupt_exit_cannot_reset_the_budget(
         runner.run(output)
 
 
+def test_invalid_dataset_leaves_output_available_for_a_corrected_start(
+    study: tuple[Path, Path, Path],
+) -> None:
+    spec, source, output = study
+    with pytest.raises(FileNotFoundError, match="subset.json"):
+        runner.run(output, experiment=spec, source=source / "typo")
+    assert not output.exists()
+    spec.write_text("""name: counts
+dataset: {entity: artists, records: 2}
+repeats: 1
+experiments: [{name: defaults, targets: [jsonl]}]
+""")
+    with pytest.raises(ValueError, match="2 records"):
+        runner.run(output, experiment=spec, source=source)
+    assert not output.exists()
+    spec.write_text(spec.read_text().replace("records: 2", "records: 1"))
+    assert runner.run(output, experiment=spec, source=source)
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_unreadable_sqlite_output_invalidates_the_run_not_the_study(
+    study: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch, corrupt: bool
+) -> None:
+    spec, source, output = study
+    spec.write_text("""name: unreadable
+dataset: {entity: artists}
+repeats: 1
+experiments: [{name: defaults, targets: [sqlite]}]
+""")
+
+    def measure(
+        command: list[str], env: dict[str, str], work: Path, *args: object
+    ) -> dict[str, Any]:
+        if corrupt:
+            (work / "output.db").write_bytes(b"not a SQLite database")
+        return {"status": "ok", "wall_seconds": 1.0}
+
+    monkeypatch.setattr(runner.metrics, "measure", measure)
+    assert not runner.run(output, experiment=spec, source=source)
+    result = results.read(output / "runs/000001/result.json")
+    assert result["status"] == "invalid"
+    assert result["error"]
+    summary = results.read(output / "summary.json")
+    assert summary["configurations"][0]["outcomes"] == {"invalid": 1}
+    assert not summary["ranking"]
+
+
 def test_inherited_database_is_never_a_benchmark_target(
     study: tuple[Path, Path, Path],
 ) -> None:

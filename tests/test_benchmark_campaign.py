@@ -553,6 +553,40 @@ def test_only_definitive_worker_rejections_allow_immediate_retry(
         assert name not in fake.stacks
 
 
+@pytest.mark.parametrize("rejected", [True, False])
+def test_remote_database_survives_only_an_uncertain_worker_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rejected: bool
+) -> None:
+    fake = FakeAws()
+    plan = full_plan(tmp_path, "controls")
+    prepare(fake, plan)
+    worker = campaign.stack_name(plan.campaign_id, plan.assignments[0].id)
+    server = campaign.stack_name(plan.campaign_id, "db")
+    original = fake._cloudformation
+
+    def fail(operation: str, args: tuple[str, ...]) -> str:
+        if operation == "create-stack" and worker in args:
+            assert server in fake.stacks
+            if rejected:
+                raise LookupError(
+                    "An error occurred (ValidationError) when calling the CreateStack operation: invalid"
+                )
+            raise LookupError("Read timeout on endpoint URL")
+        return original(operation, args)
+
+    with monkeypatch.context() as attempt:
+        attempt.setattr(fake, "_cloudformation", fail)
+        with pytest.raises(campaign.CampaignError, match="create-stack"):
+            launch(fake, plan, tmp_path)
+    if rejected:
+        assert server not in fake.stacks
+        assert launch(fake, plan, tmp_path)["launched"] == [plan.assignments[0].id]
+    else:
+        assert server in fake.stacks
+        assert launch(fake, plan, tmp_path)["launched"] == []
+        assert not fake.deleted()
+
+
 def test_launch_and_destroy_exclude_each_other_but_not_readers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -588,6 +622,44 @@ def test_launch_and_destroy_exclude_each_other_but_not_readers(
     assert launch(fake, plan, tmp_path)["launched"] == [plan.assignments[0].id]
     assert campaign.destroy(aws, plan.campaign_id) == []
     assert blocked == ["create-stack", "delete-stack"]
+
+
+@pytest.mark.parametrize(
+    "state", ["CREATE_FAILED", "DELETE_FAILED", "ROLLBACK_COMPLETE", "ROLLBACK_FAILED"]
+)
+def test_failed_worker_can_retry_only_after_its_instance_is_gone(
+    tmp_path: Path, state: str
+) -> None:
+    fake = FakeAws()
+    aws = campaign.Aws("sandbox", ACCOUNT, fake)
+    plan = pilot_plan(tmp_path)
+    prepare(fake, plan)
+    [worker] = launch(fake, plan, tmp_path)["launched"]
+    name = campaign.stack_name(plan.campaign_id, worker)
+    fake.stacks[name]["StackStatus"] = state
+    fake.instances = [
+        {"InstanceId": "i-worker", "Tags": [{"Key": "Name", "Value": name}]}
+    ]
+    assert campaign.status(aws, plan.campaign_id)["assignments"][worker]["active"]
+    with pytest.raises(campaign.CampaignError, match="still running"):
+        launch(fake, plan, tmp_path, retry=[worker])
+    fake.instances.clear()
+    assert not campaign.status(aws, plan.campaign_id)["assignments"][worker]["active"]
+    assert launch(fake, plan, tmp_path)["launched"] == []
+    assert launch(fake, plan, tmp_path, retry=[worker])["launched"] == [worker]
+    assert fake.deleted() == [name]
+
+
+def test_rollback_frees_a_slot_only_when_complete(tmp_path: Path) -> None:
+    fake = FakeAws()
+    plan = full_plan(tmp_path, "screening")
+    prepare(fake, plan)
+    first = launch(fake, plan, tmp_path)["launched"][0]
+    stack = fake.stacks[campaign.stack_name(plan.campaign_id, first)]
+    stack["StackStatus"] = "ROLLBACK_IN_PROGRESS"
+    assert launch(fake, plan, tmp_path)["launched"] == []
+    stack["StackStatus"] = "ROLLBACK_COMPLETE"
+    assert launch(fake, plan, tmp_path)["launched"] == [plan.assignments[3].id]
 
 
 def test_launch_bounds_concurrency_and_resumes(tmp_path: Path) -> None:

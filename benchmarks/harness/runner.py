@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -211,7 +212,7 @@ def _one(
                 result["reference_id"] = reference["id"] if reference else case["id"]
             except TimeoutError:
                 raise
-            except (OSError, ValueError, KeyError) as exc:
+            except (KeyError, OSError, ValueError, sqlite3.Error) as exc:
                 result.update(
                     status="invalid", error=type(exc).__name__ if dsn else str(exc)
                 )
@@ -340,8 +341,11 @@ def run(
     spec = plan.load(experiment)
     machine = environment.discover(output)
     machine["study_id"] = study_id
-    preliminary = plan.build(spec, machine["cpus"], host_cpus=machine["cpus_logical"])
-    for case in preliminary["runs"]:
+    manifest = dataset.read_manifest(source, verify=False)
+    schedule = plan.build(
+        spec, machine["cpus"], manifest, host_cpus=machine["cpus_logical"]
+    )
+    for case in schedule["runs"]:
         _database(case)
         if case["limits"] and sys.platform != "linux":
             raise ValueError("Resource limits require Linux")
@@ -364,7 +368,8 @@ def run(
                 source,
                 spec,
                 machine,
-                preliminary["execution"]["max_seconds"],
+                manifest,
+                schedule,
                 start,
                 resume,
             )
@@ -376,15 +381,14 @@ def _run_locked(
     source: Path,
     spec: dict[str, Any],
     machine: dict[str, Any],
-    max_seconds: int,
+    manifest: dict[str, Any],
+    schedule: dict[str, Any],
     start: float,
     resume: bool,
 ) -> bool:
-    with _deadline(output, max_seconds, start, resume) as deadline:
-        manifest = dataset.read_manifest(source, verify=False)
-        schedule = plan.build(
-            spec, machine["cpus"], manifest, host_cpus=machine["cpus_logical"]
-        )
+    with _deadline(
+        output, schedule["execution"]["max_seconds"], start, resume
+    ) as deadline:
         for warning in schedule["warnings"]:
             print("Warning:", warning, file=sys.stderr)
         servers = {}

@@ -83,18 +83,25 @@ _CREATE_REJECTION = re.compile(
 class Assignment:
     """One measured machine, with its optional database server."""
 
-    id: str
-    phase: str
-    instance_type: str
-    experiments: tuple[str, ...]
     dataset: str
+    experiments: tuple[str, ...]
+    id: str
+    instance_type: str
     max_runtime_minutes: int
-    volume_gib: int  # Total per machine.
+    phase: str
     server_instance_type: str  # Empty without a separate database server.
+    volume_gib: int  # Total per machine.
 
     @property
     def architecture(self) -> str:
         return INSTANCES[self.instance_type][0]
+
+    @property
+    def machine_hours(self) -> float:
+        total = self.max_hours
+        if self.server_instance_type:
+            total += self.max_hours + DATABASE_SETUP_MINUTES / 60
+        return total
 
     @property
     def machines(self) -> list[str]:
@@ -106,13 +113,6 @@ class Assignment:
     def max_hours(self) -> float:
         """How long each of its machines can last before the guard terminates it."""
         return (self.max_runtime_minutes + GUARD_SLACK_MINUTES) / 60
-
-    @property
-    def machine_hours(self) -> float:
-        total = self.max_hours
-        if self.server_instance_type:
-            total += self.max_hours + DATABASE_SETUP_MINUTES / 60
-        return total
 
 
 @dataclass(frozen=True)
@@ -131,19 +131,34 @@ class Plan:
         return bucket_name(self.account_id)
 
     @property
-    def digest(self) -> str:
-        """What ``run`` takes as approval: the campaign, the selected machines and their limits."""
-        selected = [asdict(a) for a in self.assignments]
-        content = json.dumps([self.campaign_id, selected], sort_keys=True)
-        return hashlib.sha256(content.encode()).hexdigest()[:12]
-
-    @property
     def ceilings(self) -> dict[str, float]:
         """Totals over the selected machines; each is launched once."""
         return {
             "instance_hours": sum(a.machine_hours for a in self.assignments),
             "instances": sum(len(a.machines) for a in self.assignments),
             "volume_gib": sum(a.volume_gib * len(a.machines) for a in self.assignments),
+        }
+
+    @property
+    def digest(self) -> str:
+        """What ``run`` takes as approval: the campaign, the selected machines and their limits."""
+        selected = [asdict(a) for a in self.assignments]
+        content = json.dumps([self.campaign_id, selected], sort_keys=True)
+        return hashlib.sha256(content.encode()).hexdigest()[:12]
+
+    def report(self) -> dict[str, Any]:
+        return {
+            "archive_sha256": self.identity["archive_sha256"],
+            "assignments": [
+                {**asdict(a), **self.bounds[a.id]} for a in self.assignments
+            ],
+            "campaign_id": self.campaign_id,
+            "ceilings": self.ceilings,
+            "commit": self.identity["commit"],
+            "datasets": {name: item.describe() for name, item in self.datasets.items()},
+            "max_concurrent_hosts": self.identity["config"]["max_concurrent_hosts"],
+            "plan_digest": self.digest,
+            "usage_ceilings": self.usage,
         }
 
     @property
@@ -165,21 +180,6 @@ class Plan:
                 ):
                     usage[usage_type] = usage.get(usage_type, 0) + amount
         return usage
-
-    def report(self) -> dict[str, Any]:
-        return {
-            "assignments": [
-                {**asdict(a), **self.bounds[a.id]} for a in self.assignments
-            ],
-            "archive_sha256": self.identity["archive_sha256"],
-            "campaign_id": self.campaign_id,
-            "ceilings": self.ceilings,
-            "commit": self.identity["commit"],
-            "datasets": {name: item.describe() for name, item in self.datasets.items()},
-            "max_concurrent_hosts": self.identity["config"]["max_concurrent_hosts"],
-            "plan_digest": self.digest,
-            "usage_ceilings": self.usage,
-        }
 
 
 def price(report: Path, plan: Plan) -> dict[str, Any]:
@@ -400,13 +400,19 @@ class Aws:
         self._prefix = ["aws", "--profile", profile, "--region", REGION]
         self._runner = runner
 
+    def benchmark_stacks(self) -> list[str]:
+        # List only summaries. DescribeStacks without a name requires access to
+        # every stack's parameters and outputs, including unrelated experiments.
+        return [
+            s["StackName"]
+            for s in self.json("cloudformation", "list-stacks")["StackSummaries"]
+            if s["StackStatus"] != "DELETE_COMPLETE"
+            and s["StackName"].startswith("dkbench-")
+        ]
+
     @property
     def bucket(self) -> str:
         return bucket_name(self.account_id)
-
-    @property
-    def execution_role(self) -> str:
-        return f"arn:aws:iam::{self.account_id}:role/discogskit-benchmark-execution"
 
     def call(self, *args: str) -> str:
         result = self._runner([*self._prefix, *args, "--output", "json"])
@@ -422,20 +428,16 @@ class Aws:
             raise CampaignError(message)
         return result.stdout
 
-    def json(self, *args: str) -> dict[str, Any]:
-        output = self.call(*args)
-        return json.loads(output) if output.strip() else {}
-
-    def find(
-        self, *args: str, missing: tuple[str, ...] = ("(404)", "(NoSuchKey)")
-    ) -> str | None:
-        """Like ``call``, but None when the thing asked for doesn't exist."""
-        try:
-            return self.call(*args)
-        except CampaignError as exc:
-            if any(marker in str(exc) for marker in missing):
-                return None
-            raise
+    def campaign_stacks(self, campaign_id: str) -> dict[str, str]:
+        """Status by part name of the stacks that carry both this campaign's name prefix and its tag."""
+        prefix = stack_name(campaign_id, "")
+        return {
+            name.removeprefix(prefix): stack["StackStatus"]
+            for name in self.benchmark_stacks()
+            if name.startswith(prefix)
+            and (stack := self.stack(name))
+            and {"Key": TAG, "Value": campaign_id} in stack.get("Tags", [])
+        }
 
     def check_account(self) -> None:
         identity = self.json("sts", "get-caller-identity")
@@ -450,40 +452,6 @@ class Aws:
             raise CampaignError(
                 "use the sandbox DiscogskitBenchmark SSO permission set"
             )
-
-    def stack(self, name: str) -> dict[str, Any] | None:
-        output = self.find(
-            "cloudformation",
-            "describe-stacks",
-            "--stack-name",
-            name,
-            missing=("does not exist",),
-        )
-        return None if output is None else json.loads(output)["Stacks"][0]
-
-    def benchmark_stacks(self) -> list[str]:
-        # List only summaries. DescribeStacks without a name requires access to
-        # every stack's parameters and outputs, including unrelated experiments.
-        return [
-            s["StackName"]
-            for s in self.json("cloudformation", "list-stacks")["StackSummaries"]
-            if s["StackStatus"] != "DELETE_COMPLETE"
-            and s["StackName"].startswith("dkbench-")
-        ]
-
-    def campaign_stacks(self, campaign_id: str) -> dict[str, str]:
-        """Status by part name of the stacks that carry both this campaign's name prefix and its tag."""
-        prefix = stack_name(campaign_id, "")
-        return {
-            name.removeprefix(prefix): stack["StackStatus"]
-            for name in self.benchmark_stacks()
-            if name.startswith(prefix)
-            and (stack := self.stack(name))
-            and {"Key": TAG, "Value": campaign_id} in stack.get("Tags", [])
-        }
-
-    def wait(self, state: str, name: str) -> None:
-        self.call("cloudformation", "wait", state, "--stack-name", name)
 
     def create_stack(
         self,
@@ -517,16 +485,6 @@ class Aws:
             *tags,
         )
 
-    def ready_stack(self, name: str) -> dict[str, Any]:
-        """The stack once it has been created, with its outputs."""
-        stack = self.stack(name)
-        if stack is not None and stack["StackStatus"] == "CREATE_IN_PROGRESS":
-            self.wait("stack-create-complete", name)
-            stack = self.stack(name)
-        if stack is None or stack["StackStatus"] not in STACK_READY:
-            raise CampaignError(f"stack {name} isn't usable")
-        return stack
-
     def delete_stack(self, name: str) -> None:
         self.call(
             "cloudformation",
@@ -544,9 +502,28 @@ class Aws:
         for name in names:
             self.wait("stack-delete-complete", name)
 
+    @property
+    def execution_role(self) -> str:
+        return f"arn:aws:iam::{self.account_id}:role/discogskit-benchmark-execution"
+
+    def find(
+        self, *args: str, missing: tuple[str, ...] = ("(404)", "(NoSuchKey)")
+    ) -> str | None:
+        """Like ``call``, but None when the thing asked for doesn't exist."""
+        try:
+            return self.call(*args)
+        except CampaignError as exc:
+            if any(marker in str(exc) for marker in missing):
+                return None
+            raise
+
     def get_json(self, key: str) -> dict[str, Any] | None:
         output = self.find("s3", "cp", f"s3://{self.bucket}/{key}", "-")
         return None if output is None else json.loads(output)
+
+    def json(self, *args: str) -> dict[str, Any]:
+        output = self.call(*args)
+        return json.loads(output) if output.strip() else {}
 
     def put_json(self, key: str, value: dict[str, Any]) -> None:
         with tempfile.NamedTemporaryFile("w", suffix=".json") as stream:
@@ -559,6 +536,29 @@ class Aws:
                 f"s3://{self.bucket}/{key}",
                 "--only-show-errors",
             )
+
+    def ready_stack(self, name: str) -> dict[str, Any]:
+        """The stack once it has been created, with its outputs."""
+        stack = self.stack(name)
+        if stack is not None and stack["StackStatus"] == "CREATE_IN_PROGRESS":
+            self.wait("stack-create-complete", name)
+            stack = self.stack(name)
+        if stack is None or stack["StackStatus"] not in STACK_READY:
+            raise CampaignError(f"stack {name} isn't usable")
+        return stack
+
+    def stack(self, name: str) -> dict[str, Any] | None:
+        output = self.find(
+            "cloudformation",
+            "describe-stacks",
+            "--stack-name",
+            name,
+            missing=("does not exist",),
+        )
+        return None if output is None else json.loads(output)["Stacks"][0]
+
+    def wait(self, state: str, name: str) -> None:
+        self.call("cloudformation", "wait", state, "--stack-name", name)
 
 
 def validate_policies(aws: Aws, plan: Plan | None) -> None:
@@ -686,18 +686,25 @@ class _Progress:
     stack: str | None
     status: dict[str, Any] | None
 
-    @property
-    def launched(self) -> bool:
-        return bool(self.stack or self.launch or self.status)
-
     def active(self, now: float) -> bool:
-        """Whether its machines may still be running."""
+        """Whether to reserve a slot in addition to any instances EC2 still reports."""
+        if self.stack in (
+            "CREATE_FAILED",
+            "DELETE_FAILED",
+            "ROLLBACK_COMPLETE",
+            "ROLLBACK_FAILED",
+        ):
+            return False
         if self.status and self.status.get("status") in ("failed", "succeeded"):
             return False
         # The next launcher can see the reservation before it sees the stack.
         if self.launch is not None:
             return now < self.launch["deadline"]
         return self.stack is not None
+
+    @property
+    def launched(self) -> bool:
+        return bool(self.stack or self.launch or self.status)
 
 
 def _progress(
@@ -893,8 +900,13 @@ def _launch_locked(
                 plan.campaign_id,
             )
         except _StackRejected:
-            # Still under the campaign lock. Never remove other assignments or results.
-            aws.call("s3", "rm", f"s3://{aws.bucket}/{reservation}")
+            # Only this assignment uses the server created above. A timeout is
+            # not a rejection: the worker might already be using both resources.
+            try:
+                aws.call("s3", "rm", f"s3://{aws.bucket}/{reservation}")
+            finally:
+                if assignment.server_instance_type:
+                    aws.delete_stacks(plan.campaign_id, ["db"])
             raise
     return {
         "launched": [a.id for a in launching],

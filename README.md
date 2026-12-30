@@ -912,8 +912,11 @@ boundary first. Stack roles and instance profiles use the `/discogskit-benchmark
 the template policies with IAM Access Analyzer before deployment. The plan pins the archive checksum;
 both the launcher and each host verify the archive before use. Launch and destruction take the same
 exclusive campaign lock, even across phases. An abandoned lock expires with campaign inputs.
-If CloudFormation rejects a worker request, correct the error and run again. If the outcome is uncertain,
-the launcher keeps the reservation until the worker reports completion or its deadline passes.
+If CloudFormation rejects a worker request, the launcher releases the reservation and removes any
+database server it started for that worker. Correct the error and run again. If the outcome is uncertain,
+the launcher leaves the server running and keeps the reservation until the worker reports completion
+or its deadline passes. If the worker stack fails after launch, check `status`. When the assignment
+shows `active: false`, use `--retry` with its ID. Retrying replaces that assignment's previous results.
 See `just aws-bench run --help` for options.
 
 Use `status` to check progress and `collect` to download results to a new directory **before** `destroy` deletes

@@ -218,15 +218,25 @@ class Cgroup:
             self.path.rmdir()
             raise
 
-    def wrap(self, command: list[str]) -> list[str]:
-        """``command``, moved into this cgroup before it starts."""
-        return ["/bin/sh", "-c", _WRAPPER, str(self.path), *command]
+    def kill(self) -> None:
+        (self.path / "cgroup.kill").write_text("1")
 
-    def sample(self) -> None:
-        stat = _keyed(self.path / "memory.stat")
-        for kind in ("anon", "file"):
-            name = f"cgroup-v2-{kind}-sampled"
-            self._peaks[name] = max(stat[kind], self._peaks.get(name, 0))
+    def populated(self) -> int:
+        """How many processes are still in the cgroup."""
+        return len(_words(self.path / "cgroup.procs"))
+
+    def remove(self) -> None:
+        """Kill whatever is left and delete the cgroup."""
+        self.kill()
+        deadline = time.monotonic() + _REMOVE_TIMEOUT
+        while True:
+            try:
+                self.path.rmdir()
+                return
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise
+                time.sleep(0.01)
 
     def results(self) -> dict[str, Any]:
         """CPU, memory, pressure, swap and disk I/O of everything that ran in the cgroup."""
@@ -264,22 +274,12 @@ class Cgroup:
             "swap_peak_bytes": int(swap_peak[0]) if swap_peak else None,
         }
 
-    def populated(self) -> int:
-        """How many processes are still in the cgroup."""
-        return len(_words(self.path / "cgroup.procs"))
+    def sample(self) -> None:
+        stat = _keyed(self.path / "memory.stat")
+        for kind in ("anon", "file"):
+            name = f"cgroup-v2-{kind}-sampled"
+            self._peaks[name] = max(stat[kind], self._peaks.get(name, 0))
 
-    def kill(self) -> None:
-        (self.path / "cgroup.kill").write_text("1")
-
-    def remove(self) -> None:
-        """Kill whatever is left and delete the cgroup."""
-        self.kill()
-        deadline = time.monotonic() + _REMOVE_TIMEOUT
-        while True:
-            try:
-                self.path.rmdir()
-                return
-            except OSError:
-                if time.monotonic() > deadline:
-                    raise
-                time.sleep(0.01)
+    def wrap(self, command: list[str]) -> list[str]:
+        """``command``, moved into this cgroup before it starts."""
+        return ["/bin/sh", "-c", _WRAPPER, str(self.path), *command]
