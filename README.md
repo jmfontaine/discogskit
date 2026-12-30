@@ -821,6 +821,109 @@ Compare numbers only within one run: shared runners vary from run to run, and so
 start of the dump, not a random sample, so its throughput may not match the full dump's.
 
 
+### Comparing hardware and settings
+
+The research harness runs one configuration at a time on Linux or macOS. `just study inspect` shows the hardware,
+effective resource limits and current CLI defaults. Preview the [pilot](benchmarks/experiments/pilot.yaml) without
+a dataset or an AWS account:
+
+```shell
+just study plan benchmarks/experiments/pilot.yaml
+```
+
+Use a directory prepared by `benchmarks/subset.py fetch`, or run `just study index DIR` once on local
+`discogs_YYYYMMDD_ENTITY.xml.gz` files from one date. This writes `subset.json` alongside the dumps. The pilot
+needs one million releases. Include `--dataset DIR` in the preview to check the record count and see which
+configurations may have too few chunks to keep the workers busy.
+
+```shell
+just study run benchmarks/experiments/pilot.yaml --dataset DIR --output RESULTS
+just study resume RESULTS
+just study report RESULTS
+```
+
+`run` needs a new output directory with space for the XML and one conversion. For PostgreSQL, set
+`DISCOGSKIT_BENCH_DSN` to the URL of a dedicated `discogskit_benchmark` database. The remote experiments also
+need `DISCOGSKIT_BENCH_REMOTE_DSN`. Use a password file. The harness ignores `DATABASE_URL` and creates and
+removes a separate schema for each run. `resume` skips recorded outcomes, including failures, and rejects
+changes to the code, inputs, execution plan or machine. `report` can also read a directory of collected studies.
+Both commands check that each result belongs to its study, machine, planned run and dataset. Cross-machine
+comparisons group studies by source and lockfile contents, not just the Git commit.
+
+The study time limit includes preparation, uploads and interrupted runs. Time between a clean stop and
+`resume` does not count. If the harness dies without recording a stop time, the interval until `resume`
+counts toward the limit.
+
+Compare like measurements. The Linux cgroup peak includes page cache, while macOS samples process footprints.
+The harness leaves caches alone by default. Only on a dedicated Linux host, `DISCOGSKIT_BENCH_DEDICATED=1`
+allows dropping the host's page cache and issuing a PostgreSQL checkpoint. The memory, CPU quota and disk
+controls require a delegated cgroup v2 directory in `DISCOGSKIT_BENCH_CGROUP`. The rankings exclude diagnostic
+runs, imposed limits, remote servers, reused XML and configurations with missing or unsuccessful repetitions.
+
+#### Reusable datasets
+
+Cut the pilot input locally, without changing the original dump:
+
+```shell
+uv run python benchmarks/subset.py cut --source discogs_20261201_releases.xml.gz --records 1000000 --output DIR
+```
+
+Use the **same prepared files** for the local study and the AWS pilot. The dataset ID is the SHA-256 of a
+canonical `subset.json`. It covers the date, provenance, record counts, compressed and XML sizes and checksums,
+and whether each file is a subset or a complete dump. Results from different dataset IDs are ranked separately.
+
+The following commands use the `DiscogskitBenchmark` sandbox profile described below. Review the templates
+first. `create-foundation` creates the shared network and private bucket, not the benchmark machines.
+
+```shell
+just aws-bench create-foundation --profile PROFILE --account-id ACCOUNT
+just aws-bench dataset publish DIR --profile PROFILE --account-id ACCOUNT
+just aws-bench dataset list --profile PROFILE --account-id ACCOUNT
+just aws-bench dataset inspect ID --profile PROFILE --account-id ACCOUNT
+just aws-bench dataset fetch ID NEW_DIR --profile PROFILE --account-id ACCOUNT
+```
+
+Use the full dataset ID. `fetch --manifest-only` downloads just the manifest for offline planning. A full fetch
+verifies the downloads before making the directory available. Keep or remove local copies as needed.
+Publishing verifies the files and uploads missing objects before the manifest. Rerun after interruption:
+completed files are checked, not replaced. S3 aborts unfinished multipart uploads after a day.
+
+`datasets/` uses S3 Standard and has no automatic expiration. Budget for storage, requests and downloads
+outside AWS separately from the machine ceilings. To recover space, first destroy campaigns that reference
+the dataset, then use `just aws-bench dataset delete ID --confirm-delete ID --profile PROFILE --account-id ACCOUNT`.
+`just aws-bench dataset prune --profile PROFILE --account-id ACCOUNT` previews unpublished groups of files
+older than seven days. Pass `--apply` to delete them. Interrupted operations can leave temporary claims
+under `inputs/` that prevent deletion until they expire.
+
+#### Disposable AWS machines
+
+`just aws-bench plan pilot --account-id ACCOUNT --dataset subset=DIR` is offline. `run` requires a published
+dataset matching that manifest. It does not upload dumps. For the full study, use a larger
+subset for screening and `--dataset full=DIR` for all four complete dumps from a different date. Pass
+`--pricing-report FILE` to compare the planned usage with a priced AWS Pricing Calculator JSON report.
+The ceilings apply to one pass, not retries, and are not a spending cap.
+
+Review the plan, the [templates](benchmarks/aws/templates) and the price report before using `just aws-bench run`.
+It requires a clean reviewed commit, the plan digest, explicit resource ceilings, a report covering EC2, gp3 and
+public IPv4 usage, and a sandbox IAM Identity Center profile in `us-east-2` with the `DiscogskitBenchmark`
+permission set. Administrator profiles are rejected. The account administrator must provision the
+`discogskit-benchmark-execution` CloudFormation role and the `discogskit-benchmark-boundary` permissions
+boundary first. Stack roles and instance profiles use the `/discogskit-benchmark/` path. The launcher checks
+the template policies with IAM Access Analyzer before deployment. The plan pins the archive checksum;
+both the launcher and each host verify the archive before use. Launch and destruction take the same
+exclusive campaign lock, even across phases. An abandoned lock expires with campaign inputs.
+If CloudFormation rejects a worker request, correct the error and run again. If the outcome is uncertain,
+the launcher keeps the reservation until the worker reports completion or its deadline passes.
+See `just aws-bench run --help` for options.
+
+Use `status` to check progress and `collect` to download results to a new directory **before** `destroy` deletes
+the campaign's stacks and objects. A host watchdog and an independent AWS schedule limit instance lifetimes.
+They don't remove the stacks. `destroy` keeps the shared `dkbench-foundation` network, bucket and datasets.
+Campaign inputs expire after seven days and results after 30 days. After deleting the datasets, remove the network and
+bucket with `just aws-bench destroy-foundation --account-id ACCOUNT --profile PROFILE --confirm-destroy dkbench-foundation`.
+This refuses to delete the foundation while benchmark stacks, objects or multipart uploads remain.
+
+
 ## Development
 
 [just](https://github.com/casey/just) runs the development tasks: `just --list` shows them all.

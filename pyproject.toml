@@ -50,6 +50,13 @@ dev = [
   "testcontainers[postgres]>=4.15.0",
   "ty>=0.0.23",
 ]
+benchmark = [
+  "psutil>=7.1",
+  "pyyaml>=6.0.2",
+]
+
+[tool.uv]
+default-groups = [ "benchmark", "dev" ]
 
 [tool.pyproject-fmt]
 keep_full_version = true
@@ -78,21 +85,35 @@ run.patch = [ "subprocess" ]
 exclude = [ "benchmarks/alternatives" ]  # competitor checkouts from `just bench-setup`
 ignore_bodies_if_inherits_from = [ "Enum" ]  # CLI choice enums: Typer reads their members
 ignore_names = [
-  "CharacterDataHandler", # expat parser callback
-  "DefaultHandler",       # expat parser callback
-  "EndElementHandler",    # expat parser callback
-  "StartElementHandler",  # expat parser callback
-  "XmlDeclHandler",       # expat parser callback
-  "_callback",            # Typer app.callback()
-  "convert",              # Typer app.command()
-  "fetch_command",        # Typer app.command()
-  "get_skill",            # Typer app.command()
-  "handle_starttag",      # HTMLParser override
-  "load",                 # Typer app.command()
-  "main",                 # Typer app.command()
-  "ordered_attributes",   # expat parser setting
-  "readable",             # RawIOBase override
-  "resolve_command",      # Typer app.command()
-  "return_value",         # mock attribute setup
-  "skill_path",           # Typer app.command()
+  "CharacterDataHandler",       # expat parser callback
+  "DefaultHandler",             # expat parser callback
+  "EndElementHandler",          # expat parser callback
+  "StartElementHandler",        # expat parser callback
+  "XmlDeclHandler",             # expat parser callback
+  "_callback",                  # Typer app.callback()
+  "collect_command",            # Typer app.command()
+  "convert",                    # Typer app.command()
+  "create_foundation_command",  # Typer app.command()
+  "cut_command",                # Typer app.command()
+  "delete_command",             # Typer app.command()
+  "destroy_command",            # Typer app.command()
+  "destroy_foundation_command", # Typer app.command()
+  "fetch_command",              # Typer app.command()
+  "get_skill",                  # Typer app.command()
+  "handle_starttag",            # HTMLParser override
+  "inspect_command",            # Typer app.command()
+  "itersize",                   # psycopg server-side cursor batch size
+  "list_command",               # Typer app.command()
+  "load",                       # Typer app.command()
+  "main",                       # Typer app.command()
+  "ordered_attributes",         # expat parser setting
+  "plan_command",               # Typer app.command()
+  "prune_command",              # Typer app.command()
+  "publish_command",            # Typer app.command()
+  "readable",                   # RawIOBase override
+  "resolve_command",            # Typer app.command()
+  "return_value",               # mock attribute setup
+  "run_command",                # Typer app.command()
+  "skill_path",                 # Typer app.command()
+  "status_command",             # Typer app.command()
 ]

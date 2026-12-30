@@ -1,0 +1,139 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  discogskit benchmarks, AWS-side safety cleanup for one campaign. Every five minutes it checks each instance's
+  own deadline, independently of that instance and of the machine that launched it. The worker and database
+  stacks import its export, so CloudFormation refuses to create them before it, or to delete it while they exist.
+
+Parameters:
+  CampaignId:
+    Type: String
+    AllowedPattern: "[a-z0-9][a-z0-9-]{0,31}"
+
+Resources:
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/dkbench-guard-${CampaignId}
+      RetentionInDays: 30
+
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      Path: /discogskit-benchmark/
+      PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/discogskit-benchmark-boundary
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: terminate-campaign-instances
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ec2:DescribeInstances
+                Resource: "*"
+              - Effect: Allow
+                Action: ec2:TerminateInstances
+                Resource: !Sub arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/discogskit:campaign: !Ref CampaignId
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/dkbench-guard-${CampaignId}:*
+
+  Function:
+    Type: AWS::Lambda::Function
+    DependsOn: LogGroup
+    Properties:
+      Code:
+        ZipFile: |
+          import os
+          import time
+
+          import boto3
+
+
+          def handler(event, context):
+              now = time.time()
+              ec2 = boto3.client("ec2")
+              pages = ec2.get_paginator("describe_instances").paginate(
+                  Filters=[
+                      {"Name": "tag:discogskit:campaign", "Values": [os.environ["CAMPAIGN_ID"]]},
+                      {"Name": "instance-state-name", "Values": ["pending", "running", "stopping", "stopped"]},
+                  ]
+              )
+              ids = [
+                  instance["InstanceId"]
+                  for page in pages
+                  for reservation in page["Reservations"]
+                  for instance in reservation["Instances"]
+                  if now >= int(next((t["Value"] for t in instance.get("Tags", [])
+                                      if t["Key"] == "discogskit:expires"), "0"))
+              ]
+              if ids:
+                  ec2.terminate_instances(InstanceIds=ids)
+                  print("Terminated", ids)
+      Environment:
+        Variables:
+          CAMPAIGN_ID: !Ref CampaignId
+      FunctionName: !Sub dkbench-guard-${CampaignId}
+      Handler: index.handler
+      Role: !GetAtt Role.Arn
+      Runtime: python3.13
+      Timeout: 60
+
+  ScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Properties:
+      Name: !Sub dkbench-${CampaignId}
+
+  ScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Path: /discogskit-benchmark/
+      PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/discogskit-benchmark-boundary
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+                aws:SourceArn: !Sub arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/dkbench-${CampaignId}
+      Policies:
+        - PolicyName: invoke-cleanup
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:dkbench-guard-${CampaignId}
+
+  Schedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      GroupName: !Ref ScheduleGroup
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      ScheduleExpression: rate(5 minutes)
+      State: ENABLED
+      Target:
+        Arn: !GetAtt Function.Arn
+        RoleArn: !GetAtt ScheduleRole.Arn
+        Input: "{}"
+
+Outputs:
+  CampaignId:
+    Value: !Ref CampaignId
+    Export:
+      Name: !Sub dkbench-guard-${CampaignId}

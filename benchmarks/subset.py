@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Build a valid subset of a Discogs dump from its first N records.
 
-The download is streamed and decompressed on the fly, and stops once the subset is complete, so only the start of the
-file is downloaded. expat decides where each record ends, so the cut doesn't depend on how the dump is formatted.
+``fetch`` streams and decompresses the download on the fly, and stops once the subset is complete, so only the start of
+the file is downloaded. ``cut`` does the same from a local dump. expat decides where each record ends, so the cut
+doesn't depend on how the dump is formatted.
 """
 
 from __future__ import annotations
@@ -11,14 +12,16 @@ import gzip
 import hashlib
 import io
 import json
+import sys
 import urllib.request
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from http.client import HTTPResponse
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Protocol
+from typing import IO, TYPE_CHECKING, Annotated, Protocol
 from urllib.parse import parse_qs, quote, urlsplit
 from xml.parsers import expat
 
@@ -30,7 +33,6 @@ if TYPE_CHECKING:
     from _typeshed import WriteableBuffer
 
 BASE_URL = "https://data.discogs.com/"
-METADATA_FILE = "subset.json"
 USER_AGENT = "discogskit-benchmark (+https://github.com/jmfontaine/discogskit)"
 
 # Year listings link each file as ?download=data%2F<year>%2Fdiscogs_<date>_<entity>.xml.gz (confirmed against
@@ -169,7 +171,7 @@ def cut(
     parser = expat.ParserCreate(encoding="UTF-8")
     depth = 0
     count = 0
-    # Offset of the latest element event. The cut point comes after it, so everything before it can be written.
+    # Offset of the latest record's end tag. The cut point comes after it, so everything before it can be written.
     mark = 0
 
     def stop(*_: object) -> None:
@@ -182,37 +184,39 @@ def cut(
                 f"the dump declares encoding {encoding!r}; only UTF-8 is supported"
             )
 
+    # Both element handlers are called for every element of the dump, so they return early below the records.
     def start(name: str, _attrs: list[str]) -> None:
-        nonlocal depth, mark
-        if count == records:
-            stop()
-        mark = parser.CurrentByteIndex
-        if depth == 0 and name != definition.name:
-            raise SubsetError(
-                f"the root element is <{name}>, expected <{definition.name}>"
-            )
-        if depth == 1 and name != definition.root_tag:
-            raise SubsetError(
-                f"<{definition.name}> contains <{name}>, expected <{definition.root_tag}>"
-            )
+        nonlocal depth
+        if depth < 2:
+            if count == records:
+                stop()
+            if depth == 0 and name != definition.name:
+                raise SubsetError(
+                    f"the root element is <{name}>, expected <{definition.name}>"
+                )
+            if depth == 1 and name != definition.root_tag:
+                raise SubsetError(
+                    f"<{definition.name}> contains <{name}>, expected <{definition.root_tag}>"
+                )
         depth += 1
 
     def end(_name: str) -> None:
         nonlocal count, depth, mark
+        depth -= 1
+        if depth > 1:
+            return
         if count == records:
             stop()
-        mark = parser.CurrentByteIndex
-        depth -= 1
-        if depth == 1:
-            count += 1
-            if count == records:
-                # Whatever follows the last record (whitespace, a comment, the root end tag) reaches the default
-                # handler or one of the element handlers, and either one stops the parse.
-                parser.DefaultHandler = stop
-        elif depth == 0:
+        if depth == 0:
             raise SubsetError(
                 f"the dump has only {count} records, fewer than {records}"
             )
+        mark = parser.CurrentByteIndex
+        count += 1
+        if count == records:
+            # Whatever follows the last record (whitespace, a comment, the root end tag) reaches the default
+            # handler or one of the element handlers, and either one stops the parse.
+            parser.DefaultHandler = stop
 
     parser.ordered_attributes = True
     parser.XmlDeclHandler = xml_decl
@@ -229,7 +233,7 @@ def cut(
         written += len(data)
 
     # expat may report the event after the last record only once it has read the whole next token, chunks later, so
-    # the bytes after the latest event stay pending until the parse gets past them. A bytearray grows in place, so a
+    # the bytes after the latest record stay pending until the parse gets past them. A bytearray grows in place, so a
     # text node spanning many chunks doesn't get copied once per chunk.
     pending = bytearray()
     pending_start = 0  # Offset of pending in the decompressed dump.
@@ -267,6 +271,29 @@ class _CountingReader(io.RawIOBase):
         return count
 
 
+def _gzip_writer(raw: IO[bytes]) -> gzip.GzipFile:
+    # mtime=0 and no file name keep the .gz byte-identical across runs, with nothing about the host in it.
+    return gzip.GzipFile(compresslevel=6, filename="", fileobj=raw, mode="wb", mtime=0)
+
+
+def _metadata(
+    raw: io.BufferedRandom, path: Path, entity: str, records: int, result: Cut
+) -> dict[str, object]:
+    """The manifest entry of the subset just written to ``path``, open as ``raw``."""
+    raw.seek(0)
+    gz_sha256 = hashlib.file_digest(raw, "sha256").hexdigest()
+    return {
+        "entity": entity,
+        "file": path.name,
+        "gz_bytes": raw.tell(),
+        "gz_sha256": gz_sha256,
+        "kind": "subset",
+        "records": records,
+        "xml_bytes": result.xml_bytes,
+        "xml_sha256": result.xml_sha256,
+    }
+
+
 def fetch(key: str, entity: str, records: int, path: Path) -> dict[str, object]:
     """Stream ``key``'s first ``records`` records into a gzipped subset at ``path``; return its metadata."""
     url = f"{BASE_URL}?download={quote(key, safe='')}"
@@ -277,13 +304,11 @@ def fetch(key: str, entity: str, records: int, path: Path) -> dict[str, object]:
             counter = _CountingReader(response)
             with (
                 gzip.GzipFile(fileobj=counter, mode="rb") as xml,
-                partial.open("wb") as raw,
-                # mtime=0 and no file name keep the .gz byte-identical across runs.
-                gzip.GzipFile(
-                    compresslevel=6, filename="", fileobj=raw, mode="wb", mtime=0
-                ) as compressed,
+                partial.open("w+b") as raw,
             ):
-                result = cut(xml, compressed, entity, records)
+                with _gzip_writer(raw) as compressed:
+                    result = cut(xml, compressed, entity, records)
+                metadata = _metadata(raw, path, entity, records, result)
         partial.replace(path)
     except BaseException as exc:
         partial.unlink(missing_ok=True)
@@ -292,20 +317,52 @@ def fetch(key: str, entity: str, records: int, path: Path) -> dict[str, object]:
             raise SubsetError(f"fetching {entity} from {url}: {exc}") from exc
         raise
     return {
+        **metadata,
         "downloaded_bytes": counter.bytes_read,
-        "entity": entity,
-        "file": path.name,
-        "gz_bytes": path.stat().st_size,
-        "records": records,
         "source_bytes": int(source_bytes) if source_bytes else None,
         "source_url": url,
-        "xml_bytes": result.xml_bytes,
-        "xml_sha256": result.xml_sha256,
     }
 
 
+def cut_file(source: Path, records: int, output: Path) -> str:
+    """Cut a local dump's first ``records`` records into a new dataset in ``output``; return the dataset's ID.
+
+    ``source`` is only read, and no existing file is replaced.
+    """
+    from benchmarks.harness import dataset
+
+    try:
+        dump_date, entity = dataset.parse_name(source.name)
+    except ValueError as exc:
+        raise SubsetError(str(exc)) from exc
+    path = output / source.name
+    try:
+        output.mkdir(parents=True, exist_ok=True)
+        if (output / dataset.METADATA_FILE).exists():
+            raise SubsetError(f"{output / dataset.METADATA_FILE} already exists")
+        # Mode x never opens an existing file, so only a file this call created gets removed on failure.
+        with gzip.open(source, "rb") as xml, path.open("x+b") as raw:
+            try:
+                with _gzip_writer(raw) as compressed:
+                    result = cut(xml, compressed, entity, records)
+                manifest = {
+                    "dump_date": dump_date,
+                    "files": [_metadata(raw, path, entity, records, result)],
+                    "records": records,
+                }
+                dataset.write_manifest(output, manifest)
+            except BaseException:
+                path.unlink()
+                raise
+    except (EOFError, OSError, zlib.error) as exc:
+        raise SubsetError(f"cutting {source}: {exc}") from exc
+    return dataset.dataset_id(manifest)
+
+
 def _entities(value: str) -> list[str]:
-    names = [name.strip() for name in value.split(",") if name.strip()]
+    names = list(
+        dict.fromkeys(name.strip() for name in value.split(",") if name.strip())
+    )
     unknown = [name for name in names if name not in ENTITIES]
     if unknown or not names:
         raise typer.BadParameter(
@@ -343,6 +400,8 @@ def fetch_command(
     """Download each entity's first N records into OUTPUT, with their metadata in subset.json."""
 
     def action() -> None:
+        from benchmarks.harness import dataset
+
         names = _entities(entities)
         dump_date, keys = resolve(date, names)
         output.mkdir(parents=True, exist_ok=True)
@@ -359,9 +418,28 @@ def fetch_command(
             )
             typer.echo(json.dumps(files[-1], indent=2))
         metadata = {"dump_date": dump_date, "files": files, "records": records}
-        (output / METADATA_FILE).write_text(json.dumps(metadata, indent=2) + "\n")
+        (output / dataset.METADATA_FILE).write_bytes(dataset.canonical_bytes(metadata))
 
     _run(action)
+
+
+@app.command("cut")
+def cut_command(
+    source: Annotated[
+        Path,
+        typer.Option(
+            help="Local discogs_YYYYMMDD_ENTITY.xml.gz dump; only read.",
+            dir_okay=False,
+            exists=True,
+        ),
+    ],
+    records: Annotated[int, typer.Option(help="Records to keep.", min=1)],
+    output: Annotated[
+        Path, typer.Option(help="New directory for the subset and its subset.json.")
+    ],
+) -> None:
+    """Cut a local dump's first N records into OUTPUT, and print the dataset's ID."""
+    _run(lambda: typer.echo(cut_file(source, records, output)))
 
 
 @app.command("resolve")
@@ -374,4 +452,7 @@ def resolve_command(
 
 
 if __name__ == "__main__":
+    # The workflow runs this file directly, with benchmarks/ rather than its parent on sys.path.
+    if not __package__:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     app()

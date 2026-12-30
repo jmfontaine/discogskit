@@ -3,17 +3,22 @@
 import gzip
 import hashlib
 import io
+import subprocess
+import sys
 from email.message import Message
 from pathlib import Path
 from urllib.response import addinfourl
 
 import pytest
+from typer.testing import CliRunner
 
 from benchmarks import subset
+from benchmarks.harness import dataset
 from benchmarks.subset import (
     Cut,
     SubsetError,
     cut,
+    cut_file,
     fetch,
     newest_complete,
     parse_listing,
@@ -142,3 +147,107 @@ class TestFetch:
                 tmp_path / "discogs_20261001_releases.xml.gz",
             )
         assert list(tmp_path.iterdir()) == []
+
+    def test_writes_a_dataset_the_harness_verifies(self, tmp_path, monkeypatch):
+        key = "data/2026/discogs_20261001_releases.xml.gz"
+        monkeypatch.setattr(
+            subset, "resolve", lambda date, names: (date, {"releases": key})
+        )
+        monkeypatch.setattr(
+            subset,
+            "_open",
+            lambda url: addinfourl(io.BytesIO(gzip.compress(_dump())), Message(), url),
+        )
+
+        result = CliRunner().invoke(
+            subset.app,
+            [
+                "fetch",
+                "--date=20261001",
+                "--entities=releases,releases",
+                "--records=3",
+                f"--output={tmp_path}",
+            ],
+        )
+
+        assert result.exit_code == 0, result.output
+        manifest = dataset.read_manifest(tmp_path, verify=True)
+        assert manifest["records"] == 3
+        [file] = manifest["files"]
+        assert file["kind"] == "subset"
+        assert file["source_url"].startswith(subset.BASE_URL)
+        assert (tmp_path / "subset.json").read_bytes() == dataset.canonical_bytes(
+            manifest
+        )
+
+
+class TestCutFile:
+    @pytest.fixture()
+    def source(self, tmp_path):
+        path = tmp_path / "full" / "discogs_20261001_releases.xml.gz"
+        path.parent.mkdir()
+        path.write_bytes(gzip.compress(_dump()))
+        return path
+
+    def test_writes_the_same_verifiable_dataset_every_time(self, source, tmp_path):
+        before = source.read_bytes(), source.stat().st_mtime_ns
+
+        ids = [cut_file(source, 3, tmp_path / name) for name in ("a", "b")]
+
+        assert ids[0] == ids[1]
+        assert (source.read_bytes(), source.stat().st_mtime_ns) == before
+        assert list(source.parent.iterdir()) == [source]
+        manifest = dataset.read_manifest(tmp_path / "a", verify=True)
+        assert dataset.dataset_id(manifest) == ids[0]
+        assert (manifest["dump_date"], manifest["records"]) == ("20261001", 3)
+        data = (tmp_path / "a" / source.name).read_bytes()
+        assert data == (tmp_path / "b" / source.name).read_bytes()
+        # No file name flag and no modification time in the gzip header.
+        assert data[3:8] == bytes(5)
+
+    def test_never_replaces_existing_data(self, source, tmp_path):
+        cut_file(source, 3, tmp_path / "a")
+        existing = {p: p.read_bytes() for p in (tmp_path / "a").iterdir()}
+        with pytest.raises(SubsetError, match="already exists"):
+            cut_file(source, 2, tmp_path / "a")
+        assert {p: p.read_bytes() for p in (tmp_path / "a").iterdir()} == existing
+
+        content = source.read_bytes()
+        with pytest.raises(SubsetError, match="File exists"):
+            cut_file(source, 2, source.parent)
+        assert source.read_bytes() == content
+
+    @pytest.mark.parametrize(
+        ("records", "content", "error"),
+        [
+            (6, gzip.compress(_dump()), "only 5 records"),
+            (5, gzip.compress(_dump())[:40], "cutting"),
+            (1, b"not gzip", "cutting"),
+        ],
+    )
+    def test_failure_leaves_no_dataset(self, source, tmp_path, records, content, error):
+        source.write_bytes(content)
+        with pytest.raises(SubsetError, match=error):
+            cut_file(source, records, tmp_path / "out")
+        assert list((tmp_path / "out").iterdir()) == []
+
+    def test_runs_as_a_script_outside_the_checkout(self, source, tmp_path):
+        output = tmp_path / "out"
+
+        printed = subprocess.run(
+            [
+                sys.executable,
+                Path(subset.__file__),
+                "cut",
+                f"--source={source}",
+                "--records=2",
+                f"--output={output}",
+            ],
+            capture_output=True,
+            check=True,
+            cwd=tmp_path,
+            text=True,
+        ).stdout
+
+        manifest = dataset.read_manifest(output, verify=True)
+        assert printed == dataset.dataset_id(manifest) + "\n"

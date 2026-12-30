@@ -73,14 +73,14 @@ jobs:
           date=$(uv run --no-sync python benchmarks/subset.py resolve --date "$DUMP_DATE" --entities "$ENTITIES")
           echo "date=$date" >> "$GITHUB_OUTPUT"
 
-      # Caches are immutable: hashing subset.py into the key rebuilds the subset whenever the code cutting it changes.
+      # Rebuild the subset when either the cut or the manifest format changes.
       - name: Restore the subset
         id: cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           key: >-
             discogs-subset-${{ steps.dump.outputs.date }}-${{ inputs.entities }}-${{ inputs.records }}-${{
-            hashFiles('benchmarks/subset.py') }}
+            hashFiles('benchmarks/subset.py', 'benchmarks/harness/dataset.py') }}
           path: ${{ runner.temp }}/subset
 
       - name: Download the subset

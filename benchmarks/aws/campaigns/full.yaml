@@ -1,0 +1,28 @@
+# The full study. Launch one phase at a time with `run --phase NAME`; screening runs first.
+# A time limit covers the harness's own caps plus setup; a machine that finishes sooner terminates sooner.
+amis: # Ubuntu 24.04, serial 20261218, us-east-2.
+  arm64: ami-068ce966b6b27ec3a
+  x86_64: ami-09534b9ecd474ef3d
+max_concurrent_hosts: 3
+phases:
+  screening:
+    dataset: subset
+    experiments: [scaling]
+    instance_types:
+      [c8i.large, m8i.xlarge, m8i.2xlarge, m8g.2xlarge, c8i.4xlarge, m8i.8xlarge]
+    max_runtime_minutes: 1500
+    volume_gib: 128
+  controls:
+    dataset: subset
+    experiments: [memory, storage, postgresql]
+    instance_types: [m8i.2xlarge]
+    max_runtime_minutes: 540
+    # The separate PostgreSQL 18 server is optional: `--no-server` leaves it and the postgresql experiment out.
+    server_instance_type: m8i.2xlarge
+    volume_gib: 128
+  validation:
+    dataset: full
+    experiments: [validation]
+    instance_types: [m8i.2xlarge, m8g.2xlarge, m8i.8xlarge]
+    max_runtime_minutes: 780
+    volume_gib: 384

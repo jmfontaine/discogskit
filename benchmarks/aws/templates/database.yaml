@@ -1,0 +1,226 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  discogskit benchmarks, the optional remote PostgreSQL 18 server of a campaign, reachable only by benchmark hosts.
+  The stack completes once the server accepts connections. Needs foundation.yaml and the campaign's guard.yaml.
+
+Parameters:
+  FoundationStack:
+    Type: String
+    Default: dkbench-foundation
+  CampaignId:
+    Type: String
+    AllowedPattern: "[a-z0-9][a-z0-9-]{0,31}"
+  AmiId:
+    Type: AWS::EC2::Image::Id
+    Description: Ubuntu 24.04 (noble) HVM AMI matching Architecture.
+  InstanceType:
+    Type: String
+  Architecture:
+    Type: String
+    AllowedValues: [arm64, x86_64]
+  AppKey:
+    Type: String
+    Description: inputs/<campaign>/ key of the git archive of the measured commit, as tar.gz without a prefix.
+    AllowedPattern: "inputs/[A-Za-z0-9._/-]+"
+  AppSha256:
+    Type: String
+    AllowedPattern: "[0-9a-f]{64}"
+  DeadlineEpoch:
+    Type: String
+    AllowedPattern: "[0-9]{10}"
+  MaxRuntimeMinutes:
+    Type: Number
+    Description: The instance powers off, and so terminates, this long after boot at the latest.
+    MinValue: 15
+    # A host's longest run plus the time the server takes to be ready for it.
+    MaxValue: 4440
+  RootVolumeGiB:
+    Type: Number
+    Default: 16
+  DataVolumeGiB:
+    Type: Number
+    Default: 80
+
+Resources:
+  # Named after the stack's ID, so a redeploy never collides with a deleted secret.
+  Secret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      GenerateSecretString:
+        ExcludePunctuation: true
+        PasswordLength: 40
+      Name: !Sub
+        - dkbench-${CampaignId}-db-${Id}
+        - Id: !Select [2, !Split [/, !Ref AWS::StackId]]
+
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      Path: /discogskit-benchmark/
+      PermissionsBoundary: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/discogskit-benchmark-boundary
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: benchmark-database
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::dkbench-${AWS::AccountId}-${AWS::Region}/inputs/${CampaignId}/*
+              - Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:PutObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::dkbench-${AWS::AccountId}-${AWS::Region}/results/${CampaignId}/database/*
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref Secret
+              # Session Manager, for troubleshooting without SSH.
+              - Effect: Allow
+                Action:
+                  - ssm:UpdateInstanceInformation
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: "*"
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Path: /discogskit-benchmark/
+      Roles:
+        - !Ref Role
+
+  WaitHandle:
+    Type: AWS::CloudFormation::WaitConditionHandle
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      TagSpecifications:
+        - ResourceType: launch-template
+          Tags:
+            - Key: discogskit:purpose
+              Value: benchmark
+      LaunchTemplateData:
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs:
+              DeleteOnTermination: true
+              Encrypted: true
+              VolumeSize: !Ref RootVolumeGiB
+              VolumeType: gp3
+          - DeviceName: /dev/sdf
+            Ebs:
+              DeleteOnTermination: true
+              Encrypted: true
+              VolumeSize: !Ref DataVolumeGiB
+              VolumeType: gp3
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      IamInstanceProfile: !Ref InstanceProfile
+      ImageId: !Ref AmiId
+      InstanceInitiatedShutdownBehavior: terminate
+      InstanceType: !Ref InstanceType
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpPutResponseHopLimit: 1
+        HttpTokens: required
+      PropagateTagsToVolumeOnCreation: true
+      SecurityGroupIds:
+        - !ImportValue
+          Fn::Sub: ${FoundationStack}-DatabaseSecurityGroupId
+      SubnetId: !ImportValue
+        Fn::Sub: ${FoundationStack}-SubnetId
+      Tags:
+        - Key: Name
+          Value: !Sub dkbench-${CampaignId}-database
+        - Key: discogskit:architecture
+          Value: !Ref Architecture
+        # Imported from the guard, which the cleanup matches on, so no server exists without one.
+        - Key: discogskit:campaign
+          Value: !ImportValue
+            Fn::Sub: dkbench-guard-${CampaignId}
+        - Key: discogskit:expires
+          Value: !Ref DeadlineEpoch
+        - Key: discogskit:role
+          Value: database
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euo pipefail
+          exec > >(tee -a /var/log/discogskit-bench.log) 2>&1
+          # The watchdog first: whatever happens next, the instance powers off, which terminates it.
+          shutdown -h +${MaxRuntimeMinutes}
+
+          (
+              umask 077
+              cat >/etc/discogskit-bench.env <<'EOF'
+          export AWS_DEFAULT_REGION=${AWS::Region}
+          BUCKET=dkbench-${AWS::AccountId}-${AWS::Region}
+          CAMPAIGN_ID=${CampaignId}
+          SECRET_ARN=${Secret}
+          WAIT_HANDLE='${WaitHandle}'
+          EOF
+          )
+          source /etc/discogskit-bench.env
+
+          results="s3://$BUCKET/results/$CAMPAIGN_ID/database"
+          fail() {
+              printf '{"status":"failed","stage":"fetch","failed_experiments":[],"updated":%s}\n' "$(date +%s)" |
+                  aws s3 cp - "$results/status.json" || true
+              aws s3 cp /var/log/discogskit-bench.log "$results/bootstrap.log" || true
+              curl -sS -X PUT -H 'Content-Type:' \
+                  --data-binary '{"Status":"FAILURE","Reason":"fetch","UniqueId":"database","Data":"fetch"}' \
+                  "$WAIT_HANDLE" || true
+              shutdown -h now
+          }
+          trap fail ERR
+
+          case $(uname -m) in
+              x86_64) sha=63c906355a263ac275dad2bc812e2c22652822575b72ee521c3771a6b7c15765 ;;
+              aarch64) sha=469277ce294bcdce45e03f076c04e86ff68baf06c9df4c8240b4b37607b7154b ;;
+          esac
+          apt-get -o DPkg::Lock::Timeout=600 update -q
+          apt-get -o DPkg::Lock::Timeout=600 install -qy unzip
+          curl -fsSL --retry 5 -o /tmp/awscli.zip "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m)-2.44.10.zip"
+          echo "$sha  /tmp/awscli.zip" | sha256sum -c --quiet
+          unzip -q /tmp/awscli.zip -d /tmp
+          /tmp/aws/install
+
+          mkdir -p /opt/discogskit-bench/app
+          archive=/opt/discogskit-bench/app.tar.gz
+          aws s3 cp --only-show-errors "s3://$BUCKET/${AppKey}" "$archive"
+          echo "${AppSha256}  $archive" | sha256sum -c --quiet
+          tar -xzf "$archive" -C /opt/discogskit-bench/app
+          rm "$archive"
+          trap - ERR
+
+          # The server stays up until its stack is deleted, the guard's deadline or the watchdog.
+          bash /opt/discogskit-bench/app/benchmarks/aws/bootstrap.sh database || shutdown -h now
+
+  Ready:
+    Type: AWS::CloudFormation::WaitCondition
+    DependsOn: Instance
+    Properties:
+      Count: 1
+      Handle: !Ref WaitHandle
+      Timeout: "1800"
+
+Outputs:
+  PrivateIp:
+    Value: !GetAtt Instance.PrivateIp
+  SecretArn:
+    Value: !Ref Secret
