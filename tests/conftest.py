@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import uuid
 from pathlib import Path
 from typing import NoReturn, cast
 
@@ -506,3 +507,17 @@ def pg_container():
 @pytest.fixture(scope="session")
 def pg_dsn(pg_container):
     return pg_container.get_connection_url(driver=None)
+
+
+@pytest.fixture()
+def dsn(pg_dsn):
+    """A DSN whose search_path is a fresh schema, dropped after the test."""
+    import psycopg
+    from psycopg import sql
+
+    schema = f"test_{uuid.uuid4().hex[:8]}"
+    with psycopg.connect(pg_dsn, autocommit=True) as conn:
+        conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+    yield f"{pg_dsn}?options=-csearch_path%3D{schema}"
+    with psycopg.connect(pg_dsn, autocommit=True) as conn:
+        conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))

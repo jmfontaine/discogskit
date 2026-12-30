@@ -27,6 +27,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from contextlib import suppress
 from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING, Protocol
+from uuid import uuid4
 
 import psycopg
 import pyarrow as pa
@@ -37,6 +38,8 @@ from discogskit._console import status
 from discogskit.writers import OutputExistsError
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from adbc_driver_postgresql.dbapi import Connection
 
     from discogskit.entities import EntityDef
@@ -69,7 +72,11 @@ def _arrow_to_pg_type(arrow_type: pa.DataType) -> sql.Composable:
 
 
 def generate_ddl(
-    table_name: str, schema: pa.Schema, *, unlogged: bool = False
+    table_name: str,
+    schema: pa.Schema,
+    *,
+    final_name: str | None = None,
+    unlogged: bool = False,
 ) -> sql.Composed:
     """Generate CREATE TABLE DDL from an Arrow schema."""
     prefix = sql.SQL("CREATE UNLOGGED TABLE") if unlogged else sql.SQL("CREATE TABLE")
@@ -78,6 +85,12 @@ def generate_ddl(
         pg_type = _arrow_to_pg_type(field.type)
         col: sql.Composable = sql.Identifier(field.name) + sql.SQL(" ") + pg_type
         if not field.nullable:
+            # PostgreSQL 18 records NOT NULL names, including the staging
+            # table's name unless we supply the final one here.
+            if final_name is not None:
+                col += sql.SQL(" CONSTRAINT {}").format(
+                    sql.Identifier(f"{final_name}_{field.name}_not_null")
+                )
             col += sql.SQL(" NOT NULL")
         col_defs.append(col)
     return sql.SQL("{} {} (\n    {}\n)").format(
@@ -146,6 +159,7 @@ def _flush_group(
     adbc_conn,
     tables: dict[str, pa.RecordBatch],
     schemas: dict[str, pa.Schema],
+    names: dict[str, str],
 ) -> dict[str, float]:
     """Flush a subset of tables. Returns per-table flush time plus ``"_commit"``."""
     timings: dict[str, float] = {}
@@ -154,7 +168,7 @@ def _flush_group(
             t0 = time.perf_counter()
             if batch.num_rows:
                 reader = pa.RecordBatchReader.from_batches(schemas[table_name], [batch])
-                cur.adbc_ingest(table_name, reader, mode="append")
+                cur.adbc_ingest(names[table_name], reader, mode="append")
             timings[table_name] = time.perf_counter() - t0
     t_commit = time.perf_counter()
     adbc_conn.commit()
@@ -311,9 +325,19 @@ class _Closeable(Protocol):
 _CLOSE_TIMEOUT = 5.0
 
 
-def _close_with_timeout(conn: _Closeable) -> None:
-    """Call ``conn.close()`` in a thread, abandoning it after ``_CLOSE_TIMEOUT`` seconds."""
-    t = Thread(daemon=True, target=conn.close)
+def _close_with_timeout(
+    conn: _Closeable, *, cleanup: Callable[[], None] | None = None
+) -> None:
+    """Bound both cleanup and close if the server stops responding."""
+
+    def close() -> None:
+        try:
+            if cleanup is not None:
+                cleanup()
+        finally:
+            conn.close()
+
+    t = Thread(daemon=True, target=close)
     t.start()
     t.join(_CLOSE_TIMEOUT)
     if t.is_alive():
@@ -432,6 +456,8 @@ class PostgreSQLWriter:
         self._executor: ThreadPoolExecutor | None = None
         self._groups: list[list[str]] = []
         self._schemas: dict[str, pa.Schema] = {}
+        self._table_names: dict[str, str] = {}
+        self._staging_schema: str | None = None
         # cancel() only flags a request; this thread sends it, because libpq sends a cancel request over a new
         # connection to the server and waits for it with no deadline. Started last, once nothing above can fail.
         self._cancel_requested = Event()
@@ -465,14 +491,23 @@ class PostgreSQLWriter:
             )
         return schema
 
-    def _drop_tables(self, entity: EntityDef, schema: str) -> None:
-        """Drop ``entity``'s tables that exist in ``schema``. Raises ``OutputExistsError`` if other objects depend on
-        them."""
+    def _discard_staging(self) -> None:
+        """A failed load may have committed whole chunks on several connections."""
+        if self._staging_schema is None:
+            return
+        names = list(self._table_names.values())
+        try:
+            self._drop_tables(names, self._staging_schema)
+        except (psycopg.Error, OutputExistsError) as exc:
+            status(
+                "Cleanup", f"Could not remove staging tables {', '.join(names)}: {exc}"
+            )
+
+    def _drop_tables(self, names: list[str], schema: str) -> None:
+        """Drop only the named tables in this schema. Refuse any outside dependencies."""
         # One DROP for all tables: foreign keys between them don't block it, and
         # PostgreSQL lists every outside dependent.
-        tables = sql.SQL(", ").join(
-            sql.Identifier(schema, t) for t in entity.table_order
-        )
+        tables = sql.SQL(", ").join(sql.Identifier(schema, t) for t in names)
         try:
             self._conn.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(tables))
         except psycopg.errors.DependentObjectsStillExist as exc:
@@ -483,6 +518,57 @@ class PostgreSQLWriter:
                 f"depend on them.{dependents}\n"
                 "Drop or change those objects first, or load into another schema."
             ) from None
+
+    def _publish(self, entity: EntityDef) -> None:
+        """Replace all the entity's tables in one catalog transaction."""
+        schema = self._staging_schema
+        if schema is None:
+            return
+        with self._conn.transaction():
+            self._drop_tables(entity.table_order, schema)
+            existing = self._relations(schema)
+            root = entity.table_order[0]
+            for name, staged in self._table_names.items():
+                self._conn.execute(
+                    sql.SQL("ALTER TABLE {} RENAME TO {}").format(
+                        sql.Identifier(schema, staged), sql.Identifier(name)
+                    )
+                )
+                # PostgreSQL follows table OIDs through a rename, but keeps the names
+                # it gave the indexes and constraints when they were built.
+                suffix = "pkey" if name == root else f"{entity.fk_column}_idx"
+                # Like CREATE INDEX, add a number when another relation has that name.
+                index = f"{name}_{suffix}"
+                number = 0
+                while index in existing:
+                    number += 1
+                    index = f"{name}_{suffix}{number}"
+                self._conn.execute(
+                    sql.SQL("ALTER INDEX {} RENAME TO {}").format(
+                        sql.Identifier(schema, f"{staged}_{suffix}"),
+                        sql.Identifier(index),
+                    )
+                )
+                if self._fk and name != root:
+                    self._conn.execute(
+                        sql.SQL("ALTER TABLE {} RENAME CONSTRAINT {} TO {}").format(
+                            sql.Identifier(schema, name),
+                            sql.Identifier(f"{staged}_{entity.fk_column}_fkey"),
+                            sql.Identifier(f"{name}_{entity.fk_column}_fkey"),
+                        )
+                    )
+        self._staging_schema = None
+
+    def _relations(self, schema: str) -> dict[str, str]:
+        """Relation names and kinds, including tables the role can't read."""
+        return dict(
+            self._conn.execute(
+                "SELECT c.relname, c.relkind FROM pg_catalog.pg_class c "
+                "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                "WHERE n.nspname = %s",
+                (schema,),
+            )
+        )
 
     def cancel(self) -> None:
         """Ask the server to cancel any statement running on the write connections, e.g. a COPY waiting on a lock.
@@ -499,19 +585,9 @@ class PostgreSQLWriter:
         if self._overwrite:
             return
         # Only the current schema counts: a same-named table elsewhere on search_path is never ours.
-        # pg_class rather than information_schema.tables, which hides the tables
-        # this role has no privilege on. Relation kinds: table, partitioned table.
         schema = self._current_schema()
-        existing = {
-            row[0]
-            for row in self._conn.execute(
-                "SELECT c.relname FROM pg_catalog.pg_class c "
-                "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
-                "WHERE n.nspname = %s AND c.relkind IN ('p', 'r')",
-                (schema,),
-            )
-        }
-        conflict = existing & set(entity.table_order)
+        relations = self._relations(schema)
+        conflict = {t for t in entity.table_order if relations.get(t) in ("p", "r")}
         if conflict:
             example = min(conflict)
             raise OutputExistsError(
@@ -520,7 +596,7 @@ class PostgreSQLWriter:
             )
 
     def setup(self, entity: EntityDef) -> None:
-        """Open the ADBC write connections, then drop (with overwrite) and create tables in the current schema."""
+        """Open the ADBC connections and create the tables to write in the current schema."""
         # Unqualified CREATE TABLE lands in current_schema(); every check and drop
         # names it explicitly, so a same-named table elsewhere on search_path is
         # never mistaken for ours.
@@ -551,16 +627,24 @@ class PostgreSQLWriter:
             self._adbc_conns = conns
             self._executor = ThreadPoolExecutor(max_workers=n)
 
-        # Drop and recreate tables in one transaction, so a refused drop or a
-        # conflicting table leaves every table as it was.
+        # TEMP tables are private to a connection. COPY and CREATE INDEX run on
+        # separate connections, and the caller may only have CREATE on this schema.
+        prefix = f"discogskit_{uuid4().hex}_"
+        self._table_names = {
+            t: f"{prefix}{i}" if self._overwrite else t
+            for i, t in enumerate(entity.table_order)
+        }
         t_ddl = time.perf_counter()
         with self._conn.transaction():
-            if self._overwrite:
-                self._drop_tables(entity, schema)
             for t in entity.table_order:
                 try:
                     self._conn.execute(
-                        generate_ddl(t, entity.schemas[t], unlogged=self._unlogged)
+                        generate_ddl(
+                            self._table_names[t],
+                            entity.schemas[t],
+                            final_name=t if self._overwrite else None,
+                            unlogged=self._unlogged,
+                        )
                     )
                 except (
                     psycopg.errors.DuplicateObject,
@@ -578,6 +662,10 @@ class PostgreSQLWriter:
                         "--overwrite to replace existing tables."
                     ) from exc
 
+            # Arm cleanup before commit, but only once every CREATE has succeeded.
+            if self._overwrite:
+                self._staging_schema = schema
+
         n_tables = len(entity.table_order)
         mode_label = "unlogged " if self._unlogged else ""
         status(
@@ -588,7 +676,9 @@ class PostgreSQLWriter:
 
     def write_chunk(self, tables: dict[str, pa.RecordBatch]) -> dict[str, float]:
         if self._executor is None:
-            return _flush_group(self._adbc_conn, tables, self._schemas)
+            return _flush_group(
+                self._adbc_conn, tables, self._schemas, self._table_names
+            )
 
         # Multi-writer path: dispatch each group's tables to its own connection.
         futures = [
@@ -597,6 +687,7 @@ class PostgreSQLWriter:
                 conn,
                 {t: tables[t] for t in group},
                 self._schemas,
+                self._table_names,
             )
             for conn, group in zip(self._adbc_conns, self._groups)
         ]
@@ -622,14 +713,18 @@ class PostgreSQLWriter:
             conn.close()
         self._adbc_conns = []
 
-        table_order = entity.table_order
+        table_order = list(self._table_names.values())
 
         fk_col = entity.fk_column
         root = table_order[0]
 
         t0 = time.perf_counter()
         self._conn.execute(_primary_key_ddl(root))
-        status("Index", f"primary key on {root}", f"[{time.perf_counter() - t0:.2f}s]")
+        status(
+            "Index",
+            f"primary key on {entity.table_order[0]}",
+            f"[{time.perf_counter() - t0:.2f}s]",
+        )
 
         if len(table_order) > 1:
             t1 = time.perf_counter()
@@ -658,6 +753,8 @@ class PostgreSQLWriter:
                 f"{len(table_order) - 1} foreign keys",
                 f"[{time.perf_counter() - t2:.2f}s]",
             )
+
+        self._publish(entity)
 
     def close(self) -> None:
         """Release all resources.
@@ -690,4 +787,4 @@ class PostgreSQLWriter:
         self._adbc_conn = None
         self._adbc_conns = []
 
-        _close_with_timeout(self._conn)
+        _close_with_timeout(self._conn, cleanup=self._discard_staging)

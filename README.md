@@ -409,33 +409,37 @@ discogskit convert --format parquet --keep-xml discogs_20260301_releases.xml.gz
 
 Load Discogs XML dumps into a database.
 
+With `--overwrite`, readers see each entity's previous tables until the replacement data, indexes and constraints are
+ready. If a load fails or you press Ctrl+C before the switch, that entity's tables stay as they were. Earlier entities
+keep their replacements. Allow space for both copies during the load.
+
 In PostgreSQL, tables are created in the current schema — the first existing schema on `search_path` (usually `public`),
 or the schema given with `--pg-schema` (which must already exist, unless `--pg-create-schema` is also passed).
 `--pg-schema` adds `search_path` to the libpq `options` of the write and index connections, after the options the DSN
 sets or, if it sets none, those in `PGOPTIONS`, so settings such as `-c maintenance_work_mem=4GB` apply to every
 connection. Without `--overwrite`, the load stops if any of its tables already exist there, including one the role
 can't read or one another session creates just before the load creates its own, and creates none of that entity's
-tables. With `--overwrite`, the existing tables are dropped and recreated, all in one transaction; if your own views or
-foreign keys depend on them, the load stops and lists those objects instead of dropping them. The write connections open
-before anything is dropped, so a load that can't open them (for example, when the server reaches `max_connections`)
-leaves the existing tables as they were.
+tables.
+
+With `--overwrite`, PostgreSQL writes to staging tables named `discogskit_<uuid>_<number>` in the same schema. It
+drops the old tables and renames the new ones in one transaction. If your views or foreign keys depend on the old
+tables, the load stops and lists those objects. Discogskit removes the staging tables on a handled failure. They can
+remain if the process is killed, the connection is lost or another session blocks the cleanup.
+
 Every connection uses UTF-8, the encoding of the text discogskit sends: a different `client_encoding` in the DSN, its
 `options`, `PGCLIENTENCODING` or `PGOPTIONS` is ignored. If something between discogskit and the server, such as a
 connection pooler, still gives a write connection another encoding, the load stops before it drops or creates any of the
 entity's tables.
 
 Load into a database whose own encoding is UTF-8 (`SHOW server_encoding` prints `UTF8`). In one with another encoding,
-such as `LATIN1`, text that encoding can't represent, such as `東京`, stops the load partway through, after `--overwrite`
-has already dropped the existing tables.
+such as `LATIN1`, text that encoding can't represent, such as `東京`, stops the load partway through.
 
 `--pg-write-workers` splits each entity's tables into groups, one per worker, and writes each group on its own
-connection. An entity with fewer tables than workers gets one worker per table. With more than one worker, each group
-commits separately, so a failed load can leave part of a chunk in some tables: those of the groups that committed, but
-not the others. When one group fails, the load waits for the other groups to finish before it reports the error.
-After any failure, re-run the whole load with `--overwrite`.
+connection. An entity with fewer tables than workers gets one worker per table. Each group commits separately. When
+one group fails, the load waits for the other groups to finish before it reports the error.
 
-In SQLite, `--overwrite` likewise drops and recreates the tables in one transaction: if a drop fails (e.g. with `--fk`,
-a table of your own references `artists` and has rows), the load stops and every table stays as it was. Without it, an
+In SQLite, `--overwrite` holds one write transaction from the first drop through the last index. With `--fk`, a foreign
+key from one of your tables to a table being replaced stops the load before the first drop. Without `--overwrite`, an
 existing table stops the load, including one another connection creates just before the load creates its own. During the
 load, the file is in WAL journal mode with `synchronous=OFF`, for speed, so an OS crash or power loss mid-load can
 corrupt it. When the load finishes, discogskit sets `synchronous=FULL`, checkpoints the WAL into the database file,
@@ -455,16 +459,13 @@ current directory that exists and is writable: a variable naming a missing direc
 another disk, set `SQLITE_TMPDIR` to a directory there, e.g.
 `SQLITE_TMPDIR=/mnt/scratch discogskit load --dsn discogs.db discogs_20261001_releases.xml.gz`.
 
-After a failed or interrupted `load` (crash, Ctrl+C, lost connection), re-run it with `--overwrite`: the tables
-aren't consistent until a load finishes. Chunks commit as they go, so earlier chunks stay in the tables after a
-failure. With `--pg-write-workers 1` (the default) and with SQLite, a chunk commits in a single transaction on one
-connection, so it's never partially written, but earlier, already-committed chunks are still not rolled back. With
-`--pg-write-workers` above 1, the chunk that was in progress can itself end up partially written, as described above.
+Without `--overwrite`, earlier chunks stay in the tables after a failure or interruption. SQLite and PostgreSQL with
+`--pg-write-workers 1` (the default) commit each chunk in one transaction. With more workers, only some groups may
+have committed the last chunk. Re-run the failed load with `--overwrite` to replace the incomplete tables.
 
 On Ctrl+C, a PostgreSQL load cancels the write in progress on the server instead of waiting for it, so it stops
-promptly even when that write waits on a lock held by another session. The cancelled transaction commits nothing,
-though with `--pg-write-workers` above 1, other table groups may already have committed their part of that chunk. A
-server that doesn't answer the cancel request at all can still hold the load until its write ends.
+promptly even when that write waits on a lock held by another session. A server that doesn't answer the cancel
+request at all can still hold the load until its write ends.
 
 | Database | Versions |
 |----------|----------|
@@ -552,11 +553,10 @@ fails before any work if the file's directory can't hold it.
 │ --pg-write-workers                             <int range> [x>=1]  Number of parallel        │
 │                                                                    database write workers.   │
 │                                                                    Above 1, each table group │
-│                                                                    commits separately, so a  │
-│                                                                    failed load can leave     │
-│                                                                    part of a chunk in some   │
-│                                                                    tables: re-run the whole  │
-│                                                                    load with --overwrite     │
+│                                                                    commits separately.       │
+│                                                                    Without --overwrite, a    │
+│                                                                    failed load can leave an  │
+│                                                                    incomplete chunk.         │
 │                                                                    [default: 1]              │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
 

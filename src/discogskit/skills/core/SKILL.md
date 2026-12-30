@@ -172,9 +172,10 @@ it can hold the only complete files, so run again with `--overwrite` before dele
 | `Malformed XML after the last <record> record at byte <n>` / `Unexpected markup at byte <n>, before the <record> record at byte <m>` | The dump ends with a broken comment or processing instruction, such as a second XML declaration, or has markup between two records that can't be there, as when another document follows the first; none of its output was created or replaced. Check the `.xml.gz` against the matching month's `discogs_YYYYMMDD_CHECKSUM.txt`, and report it with the message if it matches |
 | `--strict: <n> unhandled XML paths in <record>` | `--strict` found elements (`a/b`), attributes (`a/@b`) or text (`a/text()`) discogskit doesn't read, listed on the `Strict` lines before it. Rerun without `--strict` to load anyway, dropping them, and report the paths |
 
-After a failed or interrupted `load`, the tables are incomplete: run it again with `--overwrite`. With
-`--pg-write-workers` above 1, each table group commits separately, so a failed load can leave part of a chunk in some
-tables: re-run the whole load with `--overwrite`.
+With `--overwrite`, `load` replaces each entity's tables together once its data, indexes and constraints are ready.
+If the load fails before that switch, the previous tables stay in place. Earlier entities keep their replacements.
+Without `--overwrite`, the tables can contain earlier chunks and, with `--pg-write-workers` above 1, part of the last
+chunk. Run the failed load again with `--overwrite`.
 
 `convert` writes into an `<entity>.partial-*` directory and moves the files into place only once all are complete, so a
 run that fails before that leaves earlier output untouched. If the move itself fails, files already moved sit next to

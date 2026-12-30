@@ -10,11 +10,9 @@ enables querying them::
 
     SELECT * FROM releases, json_each(genres) WHERE value = 'Rock';
 
-Bulk loading uses WAL journal mode, synchronous=OFF, and one transaction per chunk for maximum throughput. Both are
-temporary: ``finalize()`` switches to synchronous=FULL, checkpoints the WAL into the database file, syncs the file,
-and restores the journal mode the file had before the load, since WAL mode persists in the file. ``setup()`` checks for
-existing tables, drops them (with overwrite only) and creates the new ones in one transaction, so without overwrite a
-table another connection just created stays, and a failing drop leaves every table in place.
+Bulk loading uses WAL journal mode and synchronous=OFF. ``finalize()`` switches to synchronous=FULL, checkpoints the WAL
+into the database file, syncs the file, and restores the original journal mode. A new load commits each chunk. An
+overwrite holds one transaction from the first DROP through the last index so readers keep seeing the old tables.
 
 Connecting creates a missing database file, so the writer connects to a missing one only in ``setup()``, once the
 pipeline has checked its input: a run that fails before that leaves no file behind. Until then, a probe file shows
@@ -109,10 +107,13 @@ def _index_ddl(table_name: str, column: str) -> str:
 def _references_into(conn: sqlite3.Connection, tables: list[str]) -> list[str]:
     """``"<table> references <target>"`` for each foreign key from a table outside ``tables`` into one of them."""
     # SQLite matches table names without regard to ASCII case.
-    targets = {t.lower(): t for t in tables}
+    names = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+    existing = {name.lower() for (name,) in names}
+    targets = {t.lower(): t for t in tables if t.lower() in existing}
+    if not targets:
+        return []
     references = set()
-    names = conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-    for (name,) in names.fetchall():
+    for (name,) in names:
         if name.lower() in targets:
             continue
         for row in conn.execute(f"PRAGMA foreign_key_list({_quote(name)})"):
@@ -259,17 +260,17 @@ class SQLiteWriter:
             cur.execute("PRAGMA cache_size=-64000")
             cur.execute("PRAGMA temp_store=MEMORY")
 
-            if self._fk:
-                cur.execute("PRAGMA foreign_keys=ON")
+            cur.execute(
+                "PRAGMA foreign_keys=ON" if self._fk else "PRAGMA foreign_keys=OFF"
+            )
         except sqlite3.OperationalError as exc:
             # E.g. a read-only file or directory: WAL mode writes the file and creates files beside it.
             raise sqlite3.OperationalError(
                 f"Can't write to the SQLite database {self._path}: {exc}"
             ) from exc
 
-        # Drop and recreate tables in one transaction, so a refused drop (e.g. a user table referencing the root
-        # table, with --fk) leaves every table as it was. IMMEDIATE takes the write lock now, so no other connection
-        # can create a table between the last check and the commit.
+        # Take the write lock before the last check. On overwrite only finalize() commits;
+        # close() rolls back the drops too if parsing, writing or indexing fails.
         t_ddl = time.perf_counter()
         root = entity.table_order[0]
         fk_col = entity.fk_column
@@ -277,6 +278,14 @@ class SQLiteWriter:
         try:
             self.check(entity)
             if self._overwrite:
+                # DROP can run ON DELETE actions without raising an error.
+                if self._fk and (
+                    references := _references_into(conn, entity.table_order)
+                ):
+                    raise sqlite3.IntegrityError(
+                        f"Can't replace the {entity.name} tables in {self._path}: {', '.join(references)}, and "
+                        "--fk enforces foreign keys. Every table is unchanged."
+                    )
                 for t in reversed(entity.table_order):
                     cur.execute(f"DROP TABLE IF EXISTS {_quote(t)}")
             for t in entity.table_order:
@@ -288,16 +297,8 @@ class SQLiteWriter:
                     pk_column="id",
                 )
                 cur.execute(ddl)
-            conn.commit()
-        except sqlite3.IntegrityError as exc:
-            conn.rollback()
-            references = _references_into(conn, entity.table_order)
-            if not references:
-                raise
-            raise sqlite3.IntegrityError(
-                f"Can't replace the {entity.name} tables in {self._path}: {', '.join(references)}, and --fk "
-                f"enforces foreign keys ({exc}). Every table is unchanged."
-            ) from exc
+            if not self._overwrite:
+                conn.commit()
         except BaseException:
             conn.rollback()
             raise
@@ -348,7 +349,8 @@ class SQLiteWriter:
             timings[table_name] = time.perf_counter() - t0
 
         t_commit = time.perf_counter()
-        conn.commit()
+        if not self._overwrite:
+            conn.commit()
         timings["_commit"] = time.perf_counter() - t_commit
         return timings
 
@@ -376,12 +378,13 @@ class SQLiteWriter:
                         ddl = _index_ddl(t, fk_col)
                         check()
                         cur.execute(ddl)
-                    conn.commit()
             finally:
                 conn.execute(f"PRAGMA temp_store={int(temp_store)}")
             n_idx = len(entity.table_order) - 1
             status("Index", f"{n_idx} indexes", f"[{time.perf_counter() - t0:.2f}s]")
 
+        # Leave the interrupt handler first: it can report Ctrl+C after the last statement.
+        conn.commit()
         with _interruptible(conn):
             self._restore_journal_mode()
 

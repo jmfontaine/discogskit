@@ -564,19 +564,20 @@ class TestSQLiteWriter:
             f"Can't write to the SQLite database {db_path}: "
         )
 
-    def test_failing_drop_keeps_every_table(self, tmp_path, entity, ipc_dict):
-        """With --fk, a user table referencing artists blocks the drop; setup() rolls back every drop and names it."""
+    @pytest.mark.parametrize("action", ["NO ACTION", "CASCADE", "SET NULL"])
+    def test_failing_drop_keeps_every_table(self, tmp_path, entity, ipc_dict, action):
+        """Even a drop that SQLite would allow must not change a user's rows."""
         db_path = str(tmp_path / "test.db")
         self._load(db_path, entity, ipc_dict, fk=True)
         conn = sqlite3.connect(db_path)
         conn.execute(
-            "CREATE TABLE my_notes (artist_id INTEGER REFERENCES artists(id), note TEXT)"
+            f"CREATE TABLE my_notes (artist_id INTEGER REFERENCES artists(id) ON DELETE {action}, note TEXT)"
         )
         conn.execute("INSERT INTO my_notes VALUES (1, 'keep me')")
         conn.execute("CREATE TABLE my_tags (tag TEXT PRIMARY KEY)")
         conn.commit()
         before = {
-            t: conn.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0]
+            t: conn.execute(f'SELECT * FROM "{t}"').fetchall()
             for t in [*entity.table_order, "my_notes", "my_tags"]
         }
         conn.close()
@@ -590,13 +591,11 @@ class TestSQLiteWriter:
 
         assert str(excinfo.value) == (
             f"Can't replace the artists tables in {db_path}: my_notes references artists, and --fk enforces "
-            "foreign keys (FOREIGN KEY constraint failed). Every table is unchanged."
+            "foreign keys. Every table is unchanged."
         )
 
         conn = sqlite3.connect(db_path)
-        after = {
-            t: conn.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0] for t in before
-        }
+        after = {t: conn.execute(f'SELECT * FROM "{t}"').fetchall() for t in before}
         conn.close()
         assert after == before
 

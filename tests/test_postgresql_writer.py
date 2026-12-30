@@ -50,20 +50,6 @@ def _load(dsn, entity, ipc_dict, **options):
         writer.close()
 
 
-@pytest.fixture()
-def dsn(pg_dsn):
-    """A DSN whose search_path is a fresh schema, dropped after the test."""
-    import psycopg
-    from psycopg import sql
-
-    schema = f"test_{uuid.uuid4().hex[:8]}"
-    with psycopg.connect(pg_dsn, autocommit=True) as conn:
-        conn.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
-    yield f"{pg_dsn}?options=-csearch_path%3D{schema}"
-    with psycopg.connect(pg_dsn, autocommit=True) as conn:
-        conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
-
-
 @pytest.mark.integration
 class TestPostgreSQLWriter:
     def test_full_lifecycle(self, pg_dsn, entity, ipc_dict):
@@ -394,6 +380,29 @@ class TestOverwriteSafety:
         assert counts["artists"] == (2,)
         assert counts["artist_aliases"] == (1,)
         assert view == (2,)
+
+    def test_existing_index_name_on_an_unrelated_table(self, dsn, entity, ipc_dict):
+        import psycopg
+
+        with psycopg.connect(dsn) as conn:
+            conn.execute("CREATE TABLE notes (n integer)")
+            conn.execute("CREATE INDEX artists_pkey ON notes (n)")
+            conn.execute("CREATE INDEX artist_aliases_artist_id_idx ON notes (n)")
+
+        _load(dsn, entity, ipc_dict, overwrite=True, fk=True)
+        with psycopg.connect(dsn) as conn:
+            indexes = dict(
+                conn.execute(
+                    "SELECT indexname, tablename FROM pg_indexes WHERE schemaname = current_schema()"
+                )
+            )
+        assert (
+            indexes["artists_pkey"]
+            == indexes["artist_aliases_artist_id_idx"]
+            == "notes"
+        )
+        assert indexes["artists_pkey1"] == "artists"
+        assert indexes["artist_aliases_artist_id_idx1"] == "artist_aliases"
 
     def test_loads_into_current_schema_leaving_same_names_elsewhere_alone(
         self, entity, ipc_dict, schemas
@@ -827,12 +836,12 @@ class TestWriteGroupFailure:
         waiting = threading.Event()
         events = []
 
-        def flush(conn, tables, schemas):
+        def flush(conn, tables, schemas, names):
             if "artists" in tables:
                 raise RuntimeError("boom")
             waiting.set()
             gate.wait(30)
-            timings = real_flush(conn, tables, schemas)
+            timings = real_flush(conn, tables, schemas, names)
             events.append("sibling committed")
             return timings
 
@@ -1073,7 +1082,6 @@ class TestIndexAbort:
         from discogskit.writers.postgresql import PostgreSQLWriter
 
         entity = ENTITIES["releases"]
-        root, failing, *waiting = entity.table_order
 
         # The failing CREATE INDEX runs only once a sibling is about to start
         # its own, so there is a running build to cancel.
@@ -1094,6 +1102,7 @@ class TestIndexAbort:
         writer = PostgreSQLWriter(dsn, overwrite=True, index_workers=2)
         try:
             writer.setup(entity)
+            root, failing, *waiting = writer._table_names.values()
             with psycopg.connect(dsn, autocommit=True) as conn:
                 conn.execute(sql.SQL("DROP TABLE {}").format(sql.Identifier(failing)))
             with _locked(dsn, waiting, hold=self._HOLD):
@@ -1101,13 +1110,14 @@ class TestIndexAbort:
                 with pytest.raises(psycopg.errors.UndefinedTable):
                     writer.finalize(entity)
                 elapsed = time.monotonic() - t0
+            # Only the primary key exists. Queued indexes never ran and
+            # the ones waiting on the lock were cancelled.
+            assert self._indexed_tables(dsn) == {root}
         finally:
             writer.close()
 
         assert elapsed < self._HOLD / 2
-        # Only the primary key exists: queued indexes never ran, and the ones
-        # waiting on the lock were cancelled.
-        assert self._indexed_tables(dsn) == {root}
+        assert not self._indexed_tables(dsn)
 
     def test_failed_index_skips_queued_ones(self, dsn, monkeypatch):
         self._assert_failed_index_skips_queued_ones(dsn, monkeypatch)
@@ -1140,7 +1150,6 @@ class TestIndexAbort:
         from discogskit.writers.postgresql import PostgreSQLWriter
 
         entity = ENTITIES["releases"]
-        root, *children = entity.table_order
         workers = 2
 
         # Each started CREATE INDEX waits on the lock; the interrupt lands on the
@@ -1171,16 +1180,18 @@ class TestIndexAbort:
         writer = PostgreSQLWriter(dsn, overwrite=True, index_workers=workers)
         try:
             writer.setup(entity)
+            root, *children = writer._table_names.values()
             with _locked(dsn, children, hold=self._HOLD):
                 t0 = time.monotonic()
                 with pytest.raises(KeyboardInterrupt):
                     writer.finalize(entity)
                 elapsed = time.monotonic() - t0
+            assert self._indexed_tables(dsn) == {root}
         finally:
             writer.close()
 
         assert elapsed < self._HOLD / 2
-        assert self._indexed_tables(dsn) == {root}
+        assert not self._indexed_tables(dsn)
 
     def test_interrupt_cancels_running_index(self, dsn):
         import psycopg
@@ -1188,7 +1199,6 @@ class TestIndexAbort:
         from discogskit.writers.postgresql import PostgreSQLWriter
 
         entity = ENTITIES["artists"]
-        root, *children = entity.table_order
         main = threading.main_thread().ident
         assert main is not None
         sent = threading.Event()
@@ -1210,6 +1220,7 @@ class TestIndexAbort:
         writer = PostgreSQLWriter(dsn, overwrite=True, index_workers=2)
         try:
             writer.setup(entity)
+            root, *children = writer._table_names.values()
             with _locked(dsn, children, hold=self._HOLD):
                 interrupter = threading.Thread(target=interrupt_once_an_index_waits)
                 interrupter.start()
@@ -1220,12 +1231,13 @@ class TestIndexAbort:
                 finally:
                     elapsed = time.monotonic() - t0
                     interrupter.join()
+            assert self._indexed_tables(dsn) == {root}
         finally:
             writer.close()
 
         assert sent.is_set()
         assert elapsed < self._HOLD / 2
-        assert self._indexed_tables(dsn) == {root}
+        assert not self._indexed_tables(dsn)
 
 
 @pytest.mark.integration
@@ -1294,7 +1306,9 @@ class TestInterruptCancelsCopy:
 
         def setup(writer, entity):
             real_setup(writer, entity)
-            stack.enter_context(_locked(dsn, entity.table_order, hold=self._HOLD))
+            stack.enter_context(
+                _locked(dsn, writer._table_names.values(), hold=self._HOLD)
+            )
             interrupter.start()
 
         monkeypatch.setattr(PostgreSQLWriter, "setup", setup)
