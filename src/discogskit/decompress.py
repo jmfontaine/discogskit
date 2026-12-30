@@ -198,9 +198,7 @@ class _Cache(enum.Enum):
     EMPTY = enum.auto()  # 0 bytes, with a marker for this .gz
     FOREIGN = enum.auto()  # no marker: not discogskit's
     FRESH = enum.auto()  # discogskit's, for this .gz
-    STALE = (
-        enum.auto()
-    )  # owned or empty, but the .gz changed or its headers weren't checked
+    STALE = enum.auto()  # source changed or gzip headers unchecked
     UNIDENTIFIED = enum.auto()  # its marker records no XML, or is damaged
 
 
