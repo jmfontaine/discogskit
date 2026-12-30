@@ -5,12 +5,25 @@ and PostgreSQL.
 
 ## Why discogskit?
 
-- **Fast.** Parallel parsing and writing squeeze maximum performance out of your machine. See [Benchmarks](#benchmarks)
-    for numbers.
-- **Easy to use.** A single command does the job. No multi-step workflows, no manual schema setup.
-- **Flexible outputs.** Convert to Parquet or JSONL for quick analysis without standing up a database, or load directly
-    into SQLite or PostgreSQL.
-- **Reliable.** Comprehensive unit and integration tests run against every release.
+With one command, you can convert a dump to Parquet or JSONL for analysis without a database, or load it into
+SQLite or PostgreSQL without setting up the schema yourself. We run unit and integration tests for every release.
+See [Benchmarks](#benchmarks) for a PostgreSQL comparison with custom worker counts.
+
+### Design priorities
+
+When we have to make a tradeoff, we use this order:
+
+1. **Data integrity.** Never trade correctness for speed. Reject invalid values in supported fields rather than
+   silently changing them. Within a record, discogskit skips unhandled XML paths by default. Use `--strict` to
+   report those paths and stop the run.
+2. **Duration.** Minimize the time from starting the command to finishing the output, including decompression
+   and database indexing.
+3. **Memory.** Prefer lower memory use when it costs no time. When memory is tight, favor a slower run that
+   finishes over a faster one that runs out of memory.
+4. **Disk space.** Minimize temporary storage and output size without compromising the higher priorities.
+
+Our goal is for most users to get fast results with the defaults. We should offer an override only when
+measurements show that it helps users with a particular workload or hardware configuration.
 
 ## Installation
 

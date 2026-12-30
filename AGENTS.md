@@ -4,7 +4,7 @@ Guidance for AI coding agents working in this repository.
 
 ## Project
 
-discogskit is a CLI toolkit for converting and loading Discogs XML data dumps into Parquet, JSONL, SQLite, and PostgreSQL. Built for speed (parallel decompression, parsing, and writing) and data integrity.
+discogskit is a CLI toolkit for converting and loading Discogs XML data dumps into Parquet, JSONL, SQLite, and PostgreSQL.
 
 ## Commands
 
@@ -79,6 +79,22 @@ Before finishing a change, run `just format && just lint-fix && just type-check 
 The `select` job picks the checks. A pull request that changes only the project version in `pyproject.toml` and `uv.lock`, the way `just release-prepare` or `just release-next` does, runs the `version-only` job: the lockfile, then the built wheel, source archive and installed CLI (`scripts/check_package.py`). `scripts/check_version_only.py`, whose docstring gives the rule, decides from the whole diff, never from a title, label or branch name. Every other pull request, one the script can't judge, a push to `main`, a manual run and a release get the full QA. A change to what the two recipes write must update that script too, or their pull requests run the full QA.
 
 ## Design principles
+
+Apply the [design priorities](README.md#design-priorities) in order when choosing implementations, evaluating
+benchmarks and setting defaults:
+
+1. **Data integrity.** Reject any optimization that compromises correctness or hides errors.
+2. **Duration.** Minimize end-to-end time, including decompression and index creation. A faster stage alone
+   does not justify a change.
+3. **Memory.** Prefer lower memory use at equal speed. Under memory pressure, reduce throughput as needed to
+   finish the job rather than run out of memory.
+4. **Disk space.** Reduce temporary storage and output size only after satisfying the higher priorities.
+
+Keep tuning out of the common workflow. Choose defaults that work well without user intervention. Expose an
+override only when measurements show a meaningful benefit for a specific workload or environment that the
+defaults cannot cover. Keep other implementation details internal.
+
+### Implementation guidelines
 
 - **Never assume anything about Discogs data; always confirm** — The dumps are inconsistent in many surprising ways. Don't rely on any property of their content or formatting (line breaks, indentation, nesting, comments/CDATA, encoding, which fields are present, value types, unique IDs) unless it's confirmed against real dumps, and even then handle the other cases or fail loudly. Fixtures and generated samples only show which cases the code supports; they never confirm what real dumps contain. Mark an unconfirmed claim as an assumption; never base a design on one.
 - **Fail early, fail hard** — Discogs data can be inconsistent. Never silently ingest bad data. Validation errors surface at parse time. When in doubt, reject with a helpful error.
