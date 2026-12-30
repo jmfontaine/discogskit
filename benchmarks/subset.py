@@ -12,6 +12,7 @@ import gzip
 import hashlib
 import io
 import json
+import platform
 import sys
 import urllib.request
 import zlib
@@ -21,7 +22,7 @@ from datetime import UTC, datetime
 from html.parser import HTMLParser
 from http.client import HTTPResponse
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Annotated, Protocol
+from typing import TYPE_CHECKING, Annotated, Any, Protocol
 from urllib.parse import parse_qs, quote, urlsplit
 from xml.parsers import expat
 
@@ -267,22 +268,58 @@ class _CountingReader(io.RawIOBase):
 
     def readinto(self, buffer: WriteableBuffer, /) -> int:
         count = self._raw.readinto(buffer)
+        # peek() makes only one raw read. Assemble a fragmented header before returning it.
+        if not self.bytes_read and 0 < count < 10:
+            view = memoryview(buffer).cast("B")
+            while count < min(10, len(view)):
+                more = self._raw.readinto(view[count:10])
+                if not more:
+                    break
+                count += more
         self.bytes_read += count
         return count
 
 
-def _gzip_writer(raw: IO[bytes]) -> gzip.GzipFile:
-    # mtime=0 and no file name keep the .gz byte-identical across runs, with nothing about the host in it.
-    return gzip.GzipFile(compresslevel=6, filename="", fileobj=raw, mode="wb", mtime=0)
-
-
-def _metadata(
-    raw: io.BufferedRandom, path: Path, entity: str, records: int, result: Cut
+def _cut_gzip(
+    source: io.BufferedReader[Any],
+    raw: io.BufferedRandom,
+    path: Path,
+    entity: str,
+    records: int,
 ) -> dict[str, object]:
-    """The manifest entry of the subset just written to ``path``, open as ``raw``."""
+    """Inspect the first member without seeking or consuming the header, then cut and recompress."""
+    header = source.peek(10)
+    if len(header) < 10 or header[:3] != b"\x1f\x8b\x08" or header[3] & 0xE0:
+        raise gzip.BadGzipFile("Expected a gzip/DEFLATE header without reserved flags")
+    # RFC 1952 §2.3.1: maximum and fastest are hints, not numeric levels.
+    xfl = header[8]
+    inferred = {2: 9, 4: 1}.get(xfl)
+    level = inferred if inferred is not None else 6
+    # Don't embed the local path or creation time in the subset.
+    with (
+        gzip.GzipFile(fileobj=source, mode="rb") as xml,
+        gzip.GzipFile(
+            compresslevel=level,
+            filename="",
+            fileobj=raw,
+            mode="wb",
+            mtime=0,
+        ) as compressed,
+    ):
+        result = cut(xml, compressed, entity, records)
     raw.seek(0)
     gz_sha256 = hashlib.file_digest(raw, "sha256").hexdigest()
     return {
+        "compression": {
+            "encoder": "python-gzip",
+            "level": level,
+            "level_basis": "inferred" if inferred is not None else "fallback",
+            "method": "gzip-deflate",
+            "python_version": platform.python_version(),
+            "source_first_xfl": xfl,
+            "source_tool": "unknown",
+            "zlib_version": zlib.ZLIB_RUNTIME_VERSION,
+        },
         "entity": entity,
         "file": path.name,
         "gz_bytes": raw.tell(),
@@ -303,17 +340,15 @@ def fetch(key: str, entity: str, records: int, path: Path) -> dict[str, object]:
             source_bytes = response.headers.get("Content-Length")
             counter = _CountingReader(response)
             with (
-                gzip.GzipFile(fileobj=counter, mode="rb") as xml,
+                io.BufferedReader(counter) as source,
                 partial.open("w+b") as raw,
             ):
-                with _gzip_writer(raw) as compressed:
-                    result = cut(xml, compressed, entity, records)
-                metadata = _metadata(raw, path, entity, records, result)
+                metadata = _cut_gzip(source, raw, path, entity, records)
         partial.replace(path)
     except BaseException as exc:
         partial.unlink(missing_ok=True)
         # Network, gzip (BadGzipFile is an OSError; a truncated stream raises EOFError) and disk errors.
-        if isinstance(exc, (EOFError, OSError)):
+        if isinstance(exc, (EOFError, OSError, zlib.error)):
             raise SubsetError(f"fetching {entity} from {url}: {exc}") from exc
         raise
     return {
@@ -341,13 +376,11 @@ def cut_file(source: Path, records: int, output: Path) -> str:
         if (output / dataset.METADATA_FILE).exists():
             raise SubsetError(f"{output / dataset.METADATA_FILE} already exists")
         # Mode x never opens an existing file, so only a file this call created gets removed on failure.
-        with gzip.open(source, "rb") as xml, path.open("x+b") as raw:
+        with source.open("rb") as dump, path.open("x+b") as raw:
             try:
-                with _gzip_writer(raw) as compressed:
-                    result = cut(xml, compressed, entity, records)
                 manifest = {
                     "dump_date": dump_date,
-                    "files": [_metadata(raw, path, entity, records, result)],
+                    "files": [_cut_gzip(dump, raw, path, entity, records)],
                     "records": records,
                 }
                 dataset.write_manifest(output, manifest)

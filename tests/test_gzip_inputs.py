@@ -134,14 +134,14 @@ def test_member_count_is_bounded(tmp_path, monkeypatch):
         _inspect(tmp_path, GOOD * 4)
 
 
-def _manifest(directory: Path, **changes: Any) -> None:
+def _manifest(directory: Path, *, content: bytes = GOOD, **changes: Any) -> None:
     entry = {
         "entity": "labels",
         "file": NAME,
         "kind": "subset",
         "records": 200,
-        "gz_bytes": len(GOOD),
-        "gz_sha256": hashlib.sha256(GOOD).hexdigest(),
+        "gz_bytes": len(content),
+        "gz_sha256": hashlib.sha256(content).hexdigest(),
         "xml_bytes": len(XML),
         "xml_sha256": hashlib.sha256(XML).hexdigest(),
     }
@@ -149,6 +149,39 @@ def _manifest(directory: Path, **changes: Any) -> None:
         directory,
         {"dump_date": "20260101", "records": 200, "files": [entry | changes]},
     )
+
+
+def _compression(level: int, source_xfl: int) -> dict[str, Any]:
+    return {
+        "encoder": "python-gzip",
+        "level": level,
+        "level_basis": "inferred" if source_xfl in (2, 4) else "fallback",
+        "method": "gzip-deflate",
+        "python_version": "3.13.0",
+        "source_first_xfl": source_xfl,
+        "source_tool": "unknown",
+        "zlib_version": "1.2.12",
+    }
+
+
+@pytest.mark.parametrize(
+    ("actual", "claimed", "xfl"), [(6, 9, 2), (9, 1, 4), (1, 6, 0)]
+)
+def test_rejects_wrong_writer_hint_with_matching_hashes(tmp_path, actual, claimed, xfl):
+    content = gzip.compress(XML, compresslevel=actual)
+    _manifest(tmp_path, compression=_compression(claimed, xfl), content=content)
+    with pytest.raises(ValueError, match=f"compression level {claimed}") as error:
+        _inspect(tmp_path, content)
+    assert NAME in str(error.value)
+    assert str(tmp_path) not in str(error.value)
+
+
+def test_checks_the_writer_level_not_the_source_hint(tmp_path):
+    content = gzip.compress(XML, compresslevel=1)
+    _manifest(tmp_path, compression=_compression(1, source_xfl=0), content=content)
+    result = _inspect(tmp_path, content)
+    assert result["members"][0]["xfl"] == 4
+    assert result["provenance"] == "manifest"
 
 
 def test_manifest_entry_is_verified(tmp_path):

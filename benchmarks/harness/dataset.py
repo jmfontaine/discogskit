@@ -25,7 +25,62 @@ _DIGESTS = ("gz_sha256", "xml_sha256")
 _COUNTS = ("gz_bytes", "records", "xml_bytes")
 _REQUIRED = frozenset((*_COUNTS, *_DIGESTS, "entity", "file", "kind"))
 # Where a dump came from, when that's known.
-_PROVENANCE = frozenset(("downloaded_bytes", "source_bytes", "source_url"))
+_PROVENANCE = frozenset(
+    ("compression", "downloaded_bytes", "source_bytes", "source_url")
+)
+
+
+def _writer_xfl(level: int) -> int:
+    """Python gzip marks only its fastest and maximum levels in the header."""
+    if level == 1:
+        return 4
+    if level == 9:
+        return 2
+    return 0
+
+
+def verify_writer_hint(path: Path, *, level: int, xfl: int | None) -> None:
+    """Compare the subset's first member with its recorded writer level, not the source hint."""
+    if xfl != _writer_xfl(level):
+        raise ValueError(
+            f"Gzip header does not match recorded compression level {level} for {path.name}"
+        )
+
+
+def _check_compression(value: Any) -> None:
+    """Validate the recorded writer and source hint, not today's choice of fallback level."""
+    if not isinstance(value, dict) or value.keys() != {
+        "encoder",
+        "level",
+        "level_basis",
+        "method",
+        "python_version",
+        "source_first_xfl",
+        "source_tool",
+        "zlib_version",
+    }:
+        raise ValueError("Invalid subset compression fields")
+    xfl = value["source_first_xfl"]
+    level = value["level"]
+    if (
+        value["method"] != "gzip-deflate"
+        or value["encoder"] != "python-gzip"
+        or value["source_tool"] != "unknown"
+        or type(xfl) is not int
+        or not 0 <= xfl <= 255
+        or type(level) is not int
+        or not 0 <= level <= 9
+        or any(
+            not isinstance(value[key], str) or not value[key].strip()
+            for key in ("python_version", "zlib_version")
+        )
+    ):
+        raise ValueError("Invalid subset compression settings")
+    if xfl in (2, 4):
+        if value["level_basis"] != "inferred" or _writer_xfl(level) != xfl:
+            raise ValueError("Invalid subset compression for the source gzip hint")
+    elif value["level_basis"] != "fallback":
+        raise ValueError("Invalid subset compression without a source gzip hint")
 
 
 def parse_name(name: str) -> tuple[str, str]:
@@ -55,6 +110,10 @@ def _entry(item: Any, dump_date: Any) -> dict[str, Any]:
         raise ValueError("Manifest file name does not match its date and entity")
     if item["kind"] not in _KINDS:
         raise ValueError(f"Invalid kind for {name}: {item['kind']!r}")
+    if "compression" in item:
+        if item["kind"] != "subset":
+            raise ValueError("Only subsets record compression settings")
+        _check_compression(item["compression"])
     for key in _COUNTS:
         _positive(f"{key} for {name}", item[key])
     for key in _DIGESTS:
@@ -149,7 +208,7 @@ class _HashingReader(io.RawIOBase):
         return data
 
 
-def _scan(path: Path, entity: str) -> dict[str, Any]:
+def _scan(path: Path, entity: str, *, level: int | None = None) -> dict[str, Any]:
     """Measure a dump in one streaming pass, checking that it's well-formed XML holding ``entity`` records."""
     definition = ENTITIES[entity]
     depth = records = size = 0
@@ -174,6 +233,11 @@ def _scan(path: Path, entity: str) -> dict[str, Any]:
     parser.EndElementHandler = end
     try:
         with path.open("rb") as raw:
+            if level is not None:
+                header = raw.peek(10)
+                verify_writer_hint(
+                    path, level=level, xfl=header[8] if len(header) >= 10 else None
+                )
             compressed = _HashingReader(raw)
             with gzip.GzipFile(fileobj=compressed, mode="rb") as xml:
                 while chunk := xml.read(1024 * 1024):
@@ -232,7 +296,10 @@ def verify_files(directory: Path, manifest: dict[str, Any]) -> None:
         path = directory / item["file"]
         if not _is_regular(path) or path.stat().st_size != item["gz_bytes"]:
             raise ValueError(f"Not a regular dump of the recorded size: {path}")
-        measured = _scan(path, item["entity"])
+        compression = item.get("compression")
+        measured = _scan(
+            path, item["entity"], level=compression["level"] if compression else None
+        )
         wrong = [key for key, value in measured.items() if item[key] != value]
         if wrong:
             raise ValueError(

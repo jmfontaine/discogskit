@@ -946,9 +946,20 @@ Cut the pilot input locally, without changing the original dump:
 uv run python benchmarks/subset.py cut --source discogs_20261201_releases.xml.gz --records 1000000 --output DIR
 ```
 
+Both `cut` and `fetch` write gzip/DEFLATE. They use the first gzip member's compression hint (`XFL`):
+maximum selects level 9, fastest selects level 1, and an absent or unrecognized hint falls back to level 6.
+The header doesn't identify the publisher's exact level or tool. Each new subset's `subset.json` records
+the hint, how the level was chosen, and the Python gzip and zlib versions used to write it. Later members
+may use different settings. A subset is recompressed, not a byte-for-byte slice of the publisher's archive.
+Dataset verification and gzip screening both check the subset's own gzip hint against the recorded writer
+level when present. They cannot distinguish levels that share a hint. Older subsets without compression
+metadata still work. Older harness versions that predate the `compression` field cannot read new manifests.
+
 Use the **same prepared files** for the local study and the AWS pilot. The dataset ID is the SHA-256 of a
 canonical `subset.json`. It covers the date, provenance, record counts, compressed and XML sizes and checksums,
-and whether each file is a subset or a complete dump. Results from different dataset IDs are ranked separately.
+and whether each file is a subset or a complete dump. The recorded Python and zlib versions are part of
+the provenance. Changing either version changes the dataset ID even if the compressed bytes are identical.
+Results from different dataset IDs are ranked separately.
 
 The following commands use the `DiscogskitBenchmark` sandbox profile described below. Review the templates
 first. `create-foundation` creates the shared network and private bucket, not the benchmark machines.
