@@ -3,8 +3,8 @@ name: QA
 on:
   push:
     branches: [main]
+  # Upper layers of a stack target the branch below them, not main.
   pull_request:
-    branches: [main]
   workflow_call:
     inputs:
       macos:
@@ -33,9 +33,8 @@ permissions:
 # deliberately, in every workflow at once.
 
 jobs:
-  # `version-only` for a pull request that changes the project version and nothing else, `full` for everything else: a
-  # push, a manual run, a release, and any pull request the check refuses or can't judge. If this job itself fails, no
-  # check runs and `CI passed` fails.
+  # Only a pull request to main that changes the project version and nothing else can skip full QA.
+  # If this job itself fails, no check runs and `CI passed` fails.
   select:
     name: Select checks
     runs-on: ubuntu-latest
@@ -43,7 +42,7 @@ jobs:
       selected: ${{ steps.select.outputs.selected }}
     steps:
       - name: Check out the merge commit and its history
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -60,6 +59,8 @@ jobs:
           script="$RUNNER_TEMP/check_version_only.py"
           if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
             reason="not a pull request"
+          elif [ "$GITHUB_BASE_REF" != main ]; then
+            reason="only pull requests to main qualify for version-only checks"
           elif ! git show "$GITHUB_SHA^1:scripts/check_version_only.py" >"$script"; then
             reason="the base has no version-only check"
           elif reason=$(python3 "$script" "$GITHUB_SHA" "$HEAD_SHA" 2>&1); then
