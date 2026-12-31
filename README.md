@@ -875,6 +875,41 @@ allows dropping the host's page cache and issuing a PostgreSQL checkpoint. The m
 controls require a delegated cgroup v2 directory in `DISCOGSKIT_BENCH_CGROUP`. The rankings exclude diagnostic
 runs, imposed limits, remote servers, reused XML and configurations with missing or unsuccessful repetitions.
 
+#### Preparing tools for comparison
+
+`prepare` installs the [selected tools](benchmarks/experiments/comparison.yaml) in a **new** directory.
+It resolves the two newest stable discogskit tags and `main` from GitHub, not from the working tree. Both
+discogs-xml2db exporters use the same upstream commit and Python importer. Remove entries from `tools` to
+prepare fewer subjects.
+
+```shell
+just study prepare benchmarks/experiments/comparison.yaml --output benchmarks/output/tools
+just study smoke benchmarks/output/tools
+```
+
+Preparation needs Git, uv and network access. It builds upstream code, so use a trusted build host.
+Each discogskit version gets a non-editable environment from its own `uv.lock`. The xml2db importer uses
+`psycopg2-binary`. Selecting .NET downloads a checksum-verified private SDK and publishes a self-contained
+Release executable. No system .NET installation is needed.
+
+Keep both pin files. To repeat `prepare`, use a new output directory and one of these options:
+
+- `--sources benchmarks/output/tools/sources.json` installs the same commits on another machine. Each
+  platform resolves its own dependencies without looking up branch heads or tags again.
+- `--pins benchmarks/output/tools/pins.json` also requires the same platform, Python, uv and dependencies.
+
+Use only trusted pin files. `tools.json` identifies the installed files and both pin files. Keep the
+installation in place, including its `.discogskit-comparison` marker. `smoke` refuses to write results
+without that marker. A failed preparation records its stage and a bounded diagnostic in `failure.json` instead.
+
+`smoke` checks the installation hashes and launches each entry point offline. It requires `sandbox-exec`
+on macOS or Bubblewrap (`bwrap`) with user namespaces on Linux. Each check gets a temporary workspace,
+read-only access to its installation and a clean environment. The workspace limit caps individual files
+and stops the run if sampled total usage exceeds the limit. The sandbox is for cooperating tools, not
+hostile code. `smoke.json` reports verification failures, exporter startup and driver checks. The harness
+checks for the shared import scripts and SQL files without executing them.
+Neither command connects to PostgreSQL or needs a Discogs dump.
+
 #### Screening gzip decoders
 
 Run the [decoder screen](benchmarks/experiments/gzip-decode.yaml) in a separate environment, with GNU gzip

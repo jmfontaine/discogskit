@@ -23,6 +23,21 @@ def main() -> int:
     commands.add_parser(
         "index", help="Index full dumps from one date without replacing a manifest"
     ).add_argument("directory", type=Path)
+    prepare = commands.add_parser(
+        "prepare", help="Resolve and install comparison subjects into a new directory"
+    )
+    prepare.add_argument("experiment", type=Path)
+    prepare.add_argument("--output", required=True, type=Path)
+    replay = prepare.add_mutually_exclusive_group()
+    replay.add_argument(
+        "--pins", type=Path, help="Replay a trusted platform-specific pins.json"
+    )
+    replay.add_argument(
+        "--sources", type=Path, help="Use commits from a portable sources.json"
+    )
+    commands.add_parser(
+        "smoke", help="Check installed comparison subjects in offline sandboxes"
+    ).add_argument("directory", type=Path)
     screen = commands.add_parser(
         "gzip", help="Qualify gzip decoders and measure warmed-input decoding"
     )
@@ -71,6 +86,16 @@ def main() -> int:
                     indent=2,
                 )
             )
+        elif args.command == "prepare":
+            from .harness.comparison.prepare import prepare as install
+
+            install(args.experiment, args.output, args.pins, source_file=args.sources)
+            print(args.output / "sources.json")
+            print(args.output / "pins.json")
+        elif args.command == "smoke":
+            from .harness.comparison.smoke import smoke
+
+            return int(not smoke(args.directory))
         elif args.command == "gzip":
             from .harness.gzip.screen import screen_decoders
 
