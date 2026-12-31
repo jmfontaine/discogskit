@@ -25,9 +25,8 @@ from pathlib import Path
 from typing import Any
 from xml.parsers import expat
 
-from ...ci import BenchmarkError
 from .. import dataset
-from . import adapters, fixtures, objects, postgres, release_facts
+from . import adapters, fixtures, isolation, objects, postgres, release_facts
 from .evidence import Evidence
 
 _CHILDREN = objects._DISCOGSKIT["releases"][1]
@@ -88,7 +87,7 @@ def _remaining(deadline: float) -> int:
     """Whole seconds left before ``deadline``, a ``time.monotonic()`` value."""
     seconds = math.floor(deadline - time.monotonic())
     if seconds < 1:
-        raise BenchmarkError("Release validation deadline exceeded")
+        raise isolation.CaseTimeout("Release validation deadline exceeded")
     return seconds
 
 
@@ -197,6 +196,8 @@ def reference(path: Path, item: dict[str, Any], *, deadline: float) -> Reference
                     if len(window) > _MAX_RECORD_BYTES:
                         raise ValueError("Release record is too large")
         parser.Parse(b"", True)
+    except TimeoutError:
+        raise
     except (EOFError, OSError, expat.ExpatError, zlib.error):
         raise ValueError("Cannot read the releases dump") from None
     measured = {
@@ -270,6 +271,8 @@ def inspect(
             (table, int(query(_ORPHANS.format(table=table)))) for table in _CHILDREN
         ]
         sample = db.rows(release_ids=expected.sample.ids, timeout=_remaining(deadline))
+    except (TimeoutError, subprocess.TimeoutExpired):
+        raise
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         # The client's messages name private paths.
         raise adapters.VerificationError("Cannot verify loaded releases") from None
