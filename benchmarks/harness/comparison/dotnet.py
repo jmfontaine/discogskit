@@ -52,18 +52,6 @@ _PUBLISH_FLAGS = (
     "-p:PublishTrimmed=true",
     "-p:DebugType=None",
 )
-# What the build needs from the caller's environment; everything else is left out.
-_INHERITED = (
-    "PATH",
-    "HTTPS_PROXY",
-    "HTTP_PROXY",
-    "NO_PROXY",
-    "https_proxy",
-    "http_proxy",
-    "no_proxy",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-)
 
 
 def _rid() -> str:
@@ -107,32 +95,32 @@ def _download(url: str, sha512: str, path: Path) -> None:
 
 def _environment(env: dict[str, str], root: Path) -> dict[str, str]:
     directories = {
-        "HOME": "home",
         "DOTNET_CLI_HOME": "home",
-        "TMPDIR": "tmp",
-        "NUGET_PACKAGES": "packages",
+        "HOME": "home",
         "NUGET_HTTP_CACHE_PATH": "http-cache",
+        "NUGET_PACKAGES": "packages",
         "NUGET_PLUGINS_CACHE_PATH": "plugins-cache",
         "NUGET_SCRATCH": "scratch",
+        "TMPDIR": "tmp",
     }
     for name in set(directories.values()):
         (root / name).mkdir()
     return {
-        **{name: env[name] for name in _INHERITED if name in env},
         **{name: str(root / value) for name, value in directories.items()},
-        "DOTNET_ROOT": str(root / "sdk"),
-        "DOTNET_MULTILEVEL_LOOKUP": "0",
-        "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
-        "DOTNET_NOLOGO": "1",
-        "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
-        "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false",
         "DOTNET_ADD_GLOBAL_TOOLS_TO_PATH": "false",
-        "DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE": "1",
+        "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
         "DOTNET_CLI_USE_MSBUILD_SERVER": "0",
-        "MSBUILDDISABLENODEREUSE": "1",
-        "UseSharedCompilation": "false",
+        "DOTNET_CLI_WORKLOAD_UPDATE_NOTIFY_DISABLE": "1",
+        "DOTNET_GENERATE_ASPNET_CERTIFICATE": "false",
+        "DOTNET_MULTILEVEL_LOOKUP": "0",
+        "DOTNET_NOLOGO": "1",
+        "DOTNET_ROOT": str(root / "sdk"),
+        "DOTNET_SKIP_FIRST_TIME_EXPERIENCE": "1",
         # The SDK then runs on a Linux host without ICU; the project is invariant itself.
         "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT": "1",
+        "MSBUILDDISABLENODEREUSE": "1",
+        "PATH": env["PATH"],
+        "UseSharedCompilation": "false",
     }
 
 
@@ -141,8 +129,8 @@ def build(
     destination: Path,
     *,
     env: dict[str, str],
-    revision: str,
     lock: dict[str, Any] | None = None,
+    revision: str,
 ) -> dict[str, Any]:
     """Publish the parser of ``source``, a discogs-xml2db tree, as ``destination/discogs``.
 
@@ -200,8 +188,8 @@ def build(
     packages = [
         {
             "name": path.parent.parent.name,
-            "version": path.parent.name,
             "sha512": path.read_text(encoding="ascii").strip(),
+            "version": path.parent.name,
         }
         for path in sorted((root / "packages").glob("*/*/*.nupkg.sha512"))
     ]
@@ -210,11 +198,11 @@ def build(
     if len(versions) != 1:
         raise RuntimeError(f"restore didn't download one version of {runtime}")
     return {
-        "rid": rid,
-        "sdk": {"version": _SDK_VERSION, "url": url, "sha512": _SDK_SHA512[rid]},
-        "runtime_version": versions[0],
-        "publish_flags": flags,
+        "lock": json.loads(lock_file.read_text(encoding="utf-8-sig")),
         "package_source": _FEED,
         "packages": packages,
-        "lock": json.loads(lock_file.read_text(encoding="utf-8-sig")),
+        "publish_flags": flags,
+        "rid": rid,
+        "runtime_version": versions[0],
+        "sdk": {"sha512": _SDK_SHA512[rid], "url": url, "version": _SDK_VERSION},
     }

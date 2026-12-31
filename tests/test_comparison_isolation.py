@@ -1,6 +1,7 @@
 """Tests for benchmarks/harness/comparison/isolation.py: what a command run in its sandbox can reach and fill."""
 
 import json
+import shutil
 import socket
 import subprocess
 import sys
@@ -10,7 +11,7 @@ from typing import Any
 import pytest
 
 from benchmarks.ci import BenchmarkError
-from benchmarks.harness.comparison import isolation
+from benchmarks.harness.comparison import isolation, prepare
 from tests.conftest import require_or_skip
 
 # Exits 0 and writes what it could do to ``seen.json``; its arguments are a file it may read, one it may not and the
@@ -123,6 +124,42 @@ def test_the_command_reaches_only_what_it_is_given(
     assert "AWS_SECRET_ACCESS_KEY" not in environment
     assert environment["HOME"] == str((tmp_path / "work").resolve())
     assert allowed.read_text() == "input"
+
+
+@needs_sandbox
+def test_sandbox_launches_a_uv_virtual_environment(tmp_path: Path) -> None:
+    uv = shutil.which("uv")
+    if not uv:
+        require_or_skip("uv is unavailable", "DISCOGSKIT_REQUIRE_BWRAP")
+    tool = tmp_path.resolve() / "tool"
+    venv = tool / "venv"
+    prepare.execute(
+        [
+            uv,
+            "venv",
+            "--offline",
+            "--no-project",
+            "--python",
+            str(Path(sys.executable).resolve()),
+            str(venv),
+        ],
+        cwd=tmp_path,
+        env=prepare._environment(tmp_path),
+        timeout=10,
+    )
+    work = tmp_path / "work"
+    work.mkdir()
+    log = tmp_path / "run.log"
+    result = isolation.run(
+        [str(venv / "bin/python"), "-I", "-c", "import sys; print(sys.prefix)"],
+        log=log,
+        max_workspace_mib=1,
+        readonly=[tool, Path(sys.base_prefix)],
+        timeout=10,
+        work=work,
+    )
+    assert result["status"] == "ok", log.read_text()
+    assert log.read_text().strip() == str(venv)
 
 
 @needs_sandbox
