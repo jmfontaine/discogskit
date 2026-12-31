@@ -1,0 +1,12 @@
+# Run with 'just study compare ... --qualify DUMPS'. Fresh databases, no timing repetitions.
+tools: [discogskit-stable, discogskit-previous, discogskit-main, xml2db-python, xml2db-dotnet]
+workloads: [artists, labels, masters, releases, complete]
+profiles: [standard, foreign-keys, unlogged]
+execution:
+  max_runs: 260
+  max_seconds: 1800
+  timeout_seconds: 60
+  max_gz_mib: 32
+  max_xml_mib: 64
+  max_workspace_mib: 512
+  max_cluster_mib: 2048

@@ -92,6 +92,7 @@ ignore_names = [
   "CharacterDataHandler",       # expat parser callback
   "DefaultHandler",             # expat parser callback
   "EndElementHandler",          # expat parser callback
+  "StartDoctypeDeclHandler",    # expat parser callback
   "StartElementHandler",        # expat parser callback
   "XmlDeclHandler",             # expat parser callback
   "_callback",                  # Typer app.callback()

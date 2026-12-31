@@ -43,6 +43,12 @@ def main() -> int:
     )
     compare.add_argument("experiment", type=Path)
     compare.add_argument("--tools", required=True, type=Path)
+    compare.add_argument(
+        "--qualify",
+        type=Path,
+        metavar="DUMPS",
+        help="Check semantics and failure behavior using small samples of the four local dumps",
+    )
     compare.add_argument("--pg-bin", type=Path, help="PostgreSQL 18 binary directory")
     destination = compare.add_mutually_exclusive_group(required=True)
     destination.add_argument(
@@ -116,7 +122,11 @@ def main() -> int:
 
             return int(
                 not run_comparison(
-                    args.experiment, args.tools, args.output, binaries=args.pg_bin
+                    args.experiment,
+                    args.tools,
+                    args.output,
+                    binaries=args.pg_bin,
+                    qualify=args.qualify,
                 )
             )
         elif args.command == "gzip":
