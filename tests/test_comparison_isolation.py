@@ -5,13 +5,25 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
+from concurrent.futures import Future
+from dataclasses import replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from benchmarks.ci import BenchmarkError
-from benchmarks.harness.comparison import isolation, prepare
+from benchmarks.harness import metrics, results
+from benchmarks.harness.comparison import (
+    adapters,
+    discogskit,
+    isolation,
+    postgres,
+    prepare,
+)
 from tests.conftest import require_or_skip
 
 # Exits 0 and writes what it could do to ``seen.json``; its arguments are a file it may read, one it may not and the
@@ -79,13 +91,11 @@ def run_python(
     log = tmp_path / "run.log"
     work = tmp_path / "work"
     work.mkdir(mode=0o700)
-    result = isolation.run(
+    workspace = isolation.Workspace(work, max_workspace_mib=1, timeout=20)
+    result = workspace.run(
         [str(Path(sys.executable).resolve()), "-c", script, *args],
-        work=work,
-        readonly=[Path(sys.base_prefix), *readonly],
         log=log,
-        timeout=20,
-        max_workspace_mib=1,
+        readonly=[Path(sys.base_prefix), *readonly],
     )
     return result, log.read_text()
 
@@ -150,13 +160,11 @@ def test_sandbox_launches_a_uv_virtual_environment(tmp_path: Path) -> None:
     work = tmp_path / "work"
     work.mkdir()
     log = tmp_path / "run.log"
-    result = isolation.run(
+    workspace = isolation.Workspace(work, max_workspace_mib=1, timeout=10)
+    result = workspace.run(
         [str(venv / "bin/python"), "-I", "-c", "import sys; print(sys.prefix)"],
         log=log,
-        max_workspace_mib=1,
         readonly=[tool, Path(sys.base_prefix)],
-        timeout=10,
-        work=work,
     )
     assert result["status"] == "ok", log.read_text()
     assert log.read_text().strip() == str(venv)
@@ -193,12 +201,706 @@ def test_read_only_paths_must_be_apart_from_the_work_directory(
     work = tmp_path / "work"
     work.mkdir()
 
+    workspace = isolation.Workspace(work, max_workspace_mib=1, timeout=20)
     with pytest.raises(BenchmarkError, match="overlaps"):
-        isolation.run(
+        workspace.run(
             ["/usr/bin/true"],
-            work=work,
-            readonly=[tmp_path / readonly],
             log=tmp_path / "run.log",
-            timeout=20,
-            max_workspace_mib=1,
+            readonly=[tmp_path / readonly],
         )
+
+
+@needs_sandbox
+def test_stages_share_files_and_storage_but_cannot_resume_a_failed_case(
+    tmp_path: Path,
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    case = isolation.Workspace(work, max_workspace_mib=1, timeout=10)
+
+    def stage(name: str, script: str) -> str:
+        return case.run(
+            [str(Path(sys.executable).resolve()), "-c", script],
+            log=tmp_path / name,
+            readonly=[Path(sys.base_prefix)],
+        )["status"]
+
+    assert stage("export", "open('first', 'wb').write(b'a' * 700000)") == "ok"
+    with pytest.raises(BenchmarkError, match="isn't empty"):
+        isolation.Workspace(work, max_workspace_mib=1, timeout=10)
+    assert (
+        stage("import", "open('second', 'wb').write(open('first','rb').read())")
+        == "workspace-limit"
+    )
+    with pytest.raises(BenchmarkError, match="failed case"):
+        stage("index", "open('continued', 'w').close()")
+    assert not (work / "continued").exists()
+
+
+@needs_sandbox
+def test_stages_share_a_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    case = isolation.Workspace(work, max_workspace_mib=1, timeout=10)
+    assert (
+        case.run(["/usr/bin/true"], log=tmp_path / "first", readonly=[])["status"]
+        == "ok"
+    )
+    now = isolation.time.monotonic()
+    monkeypatch.setattr(isolation.time, "monotonic", lambda: now + 11)
+    with pytest.raises(BenchmarkError, match="timeout"):
+        case.run(["/usr/bin/true"], log=tmp_path / "second", readonly=[])
+
+
+@pytest.fixture(scope="module")
+def pg_bin() -> Path:
+    binary = shutil.which("postgres")
+    if not binary or not subprocess.check_output(
+        [binary, "--version"], env={"LC_ALL": "C"}, timeout=5
+    ).startswith(b"postgres (PostgreSQL) 18."):
+        require_or_skip("needs native PostgreSQL 18 on PATH", "DISCOGSKIT_REQUIRE_PG18")
+    return Path(binary).resolve().parent
+
+
+# Run inside the actual sandbox. A missing socket permission must not look like a rejected login.
+_ACCESS = """
+import json, socket, sys
+from pathlib import Path
+import psycopg
+
+dsn, data, other, port = sys.argv[1:]
+if sys.platform == "darwin":
+    # A psycopg wheel can mask a missing native runtime. Exercise the lookup
+    # that the pure-Python distribution uses, even with a bundled libpq.
+    import ctypes, subprocess
+    libdir = subprocess.check_output(["pg_config", "--libdir"], text=True).strip()
+    assert ctypes.CDLL(str(Path(libdir) / "libpq.dylib")).PQlibVersion() > 0
+def blocked(action):
+    try:
+        action()
+    except OSError:
+        return True
+    return False
+
+def denied(statement):
+    try:
+        conn.execute(statement)
+    except psycopg.errors.InsufficientPrivilege:
+        return True
+    return False
+
+def rejected(reason, **kwargs):
+    try:
+        with psycopg.connect(dsn, connect_timeout=2, **kwargs):
+            return False
+    except psycopg.OperationalError as exc:
+        if reason not in str(exc):
+            raise
+        return True
+
+def unix():
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(other)
+
+with psycopg.connect(dsn, autocommit=True, connect_timeout=2) as conn:
+    row = conn.execute("SELECT current_user, current_schema(), current_setting('listen_addresses'), "
+                       "current_setting('is_superuser'), inet_server_addr()").fetchone()
+    print(json.dumps({
+        "identity": row,
+        "create_role_blocked": denied("CREATE ROLE forbidden"),
+        "create_db_blocked": denied("CREATE DATABASE forbidden"),
+        "admin_blocked": rejected('password authentication failed for user "controller"', user="controller"),
+        "other_database_blocked": rejected("no pg_hba.conf entry", dbname="postgres"),
+        "wrong_password_rejected": rejected("password authentication failed", password="not-the-loader-password"),
+        "read_data_blocked": blocked(lambda: Path(data).read_text()),
+        "other_socket_blocked": blocked(unix),
+        "tcp_blocked": blocked(lambda: socket.create_connection(("127.0.0.1", int(port)), 1).close()),
+    }))
+"""
+
+
+@needs_sandbox
+def test_database_stage_can_reach_only_the_loader_and_private_socket(
+    tmp_path: Path, pg_bin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PGHOSTADDR", "127.0.0.1")
+    monkeypatch.setenv("PGSERVICE", "unconfigured")
+    monkeypatch.setenv("PGPORT", "1")
+    root = tmp_path / "cluster"
+    root.mkdir()
+    with (
+        postgres.cluster(root, binaries=pg_bin, max_cluster_mib=256) as server,
+        server.database() as db,
+        socket.socket(socket.AF_UNIX) as other,
+        socket.create_server(("127.0.0.1", 0)) as listener,
+    ):
+        other_path = db.socket.with_name("other")
+        other.bind(str(other_path))
+        other.listen()
+        data = next(root.glob("pg-*/data/PG_VERSION"))
+        assert data.read_text().strip() == "18"
+        work = tmp_path / "work"
+        work.mkdir()
+        case = isolation.Workspace(work, max_workspace_mib=8, timeout=15)
+        python = str(Path(sys.executable).absolute())
+        paths = [Path(sys.prefix), Path(sys.base_prefix)]
+        log = tmp_path / "export.log"
+        first = case.run(
+            [
+                python,
+                "-I",
+                "-c",
+                (
+                    "import socket, sys; s = socket.socket(socket.AF_UNIX); "
+                    "print(s.connect_ex(sys.argv[1]) != 0)"
+                ),
+                str(db.socket),
+            ],
+            log=log,
+            readonly=paths,
+        )
+        assert first["status"] == "ok" and log.read_text().strip() == "True", (
+            log.read_text()
+        )
+        log = tmp_path / "import.log"
+        second = case.run(
+            [
+                python,
+                "-I",
+                "-c",
+                _ACCESS,
+                db.dsn,
+                str(data),
+                str(other_path),
+                str(listener.getsockname()[1]),
+            ],
+            database=db,
+            log=log,
+            readonly=paths,
+        )
+        assert second["status"] == "ok", log.read_text()
+        assert json.loads(log.read_text()) == {
+            "admin_blocked": True,
+            "create_db_blocked": True,
+            "create_role_blocked": True,
+            "identity": [db.user, "public", "", "off", None],
+            "other_database_blocked": True,
+            "other_socket_blocked": True,
+            "read_data_blocked": True,
+            "tcp_blocked": True,
+            "wrong_password_rejected": True,
+        }
+    assert not db.socket.parent.exists()
+    assert not any(root.iterdir())
+
+
+@needs_sandbox
+def test_private_server_resets_database_and_role_and_cleans_up_on_interrupt(
+    tmp_path: Path, pg_bin: Path
+) -> None:
+    root = tmp_path / "cluster"
+    root.mkdir()
+
+    def sql(db: postgres.Database, statement: str, *, stale: bool = False) -> str:
+        with TemporaryDirectory(dir=tmp_path) as work:
+            case = isolation.Workspace(Path(work), max_workspace_mib=8, timeout=10)
+            log = tmp_path / "psql.log"
+            # On macOS the Homebrew client loads libraries from other formulae in the Cellar.
+            paths = [pg_bin.parent]
+            if "Cellar" in pg_bin.parts:
+                paths.append(
+                    next(path for path in pg_bin.parents if path.name == "Cellar")
+                )
+            result = case.run(
+                [
+                    str(db.psql),
+                    "-XAtw",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-d",
+                    db.dsn,
+                    "-c",
+                    statement,
+                ],
+                database=db,
+                log=log,
+                readonly=paths,
+            )
+            text = log.read_text().strip()
+            if stale:
+                assert result["status"] == "failed", text
+                assert f'password authentication failed for user "{db.user}"' in text
+            else:
+                assert result["status"] == "ok", text
+            return text
+
+    with (
+        pytest.raises(KeyboardInterrupt),
+        postgres.cluster(root, binaries=pg_bin, max_cluster_mib=256) as server,
+    ):
+        assert server.inventory["settings"]["server_version"].startswith("18.")
+        with (
+            pytest.raises(ValueError, match="failed stage"),
+            server.database() as first,
+        ):
+            sql(
+                first,
+                "CREATE TABLE artists(id int PRIMARY KEY); INSERT INTO artists VALUES (42); "
+                "ALTER ROLE CURRENT_USER SET search_path = pg_catalog",
+            )
+            assert sql(first, "SELECT id FROM public.artists") == "42"
+            raise ValueError("failed stage")
+        with server.database() as second:
+            sql(first, "SELECT 1", stale=True)
+            assert (
+                sql(
+                    second,
+                    "SELECT current_schema(), to_regclass('public.artists') IS NULL",
+                )
+                == "public|t"
+            )
+            raise KeyboardInterrupt
+    assert not second.socket.parent.exists()
+    assert not any(root.iterdir())
+
+
+@needs_sandbox
+def test_incompatible_help_is_local_but_failed_isolation_stops_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Replay two help transcripts through the sandbox, without requiring historical packages in CI.
+    tools = ["discogskit-previous", "discogskit-main"]
+    installed = tmp_path / "installed"
+    for tool, text in zip(
+        tools,
+        [
+            "Unrecognized usage",
+            "Usage: discogskit load [OPTIONS] PATHS...\n  --dsn TEXT\n  --help",
+        ],
+        strict=True,
+    ):
+        executable = installed / tool / "venv/bin/discogskit"
+        executable.parent.mkdir(parents=True)
+        executable.write_text(f"#!/bin/bash\nprintf '%s\\n' '{text}'\n")
+        executable.chmod(0o700)
+    selection = {
+        "tools": tools,
+        "sources": {
+            tools[0]: {"commit": "a" * 40, "ref": "v0.1.0"},
+            tools[1]: {"commit": "b" * 40, "ref": "main"},
+        },
+    }
+    (tmp_path / prepare.MARKER).touch()
+    results.save(tmp_path / "sources.json", selection)
+    results.save(tmp_path / "pins.json", selection | {"runtime": prepare.runtime()})
+    results.save(
+        tmp_path / "plan.json",
+        {
+            "spec": {
+                "tools": tools,
+                "execution": {"timeout_seconds": 10, "max_workspace_mib": 4},
+            }
+        },
+    )
+    results.save(
+        tmp_path / "tools.json",
+        {
+            "installed_sha256": prepare.tree_hash(installed),
+            **{
+                f"{name}_sha256": prepare.sha256(tmp_path / f"{name}.json")
+                for name in ("plan", "pins", "sources")
+            },
+        },
+    )
+    found = adapters.discover(tmp_path, tools)
+    assert list(found.failures) == [tools[0]]
+    assert "Unrecognized" in found.failures[tools[0]]
+    assert list(found.adapters) == [tools[1]]
+    # The sandbox command itself exits nonzero, before the client starts.
+    monkeypatch.setattr(isolation, "_SANDBOX_EXEC", "/usr/bin/false")
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/false")
+    with pytest.raises(BenchmarkError, match="isolation failed"):
+        adapters.discover(tmp_path, tools)
+
+
+class _TwoStages(discogskit.Discogskit):
+    def plan(self, workload: str, profile: str, dsn: str) -> adapters.Plan:
+        plan = super().plan(workload, profile, dsn)
+        first = adapters.Stage(("/usr/bin/true",), False, "export", ())
+        second = adapters.Stage(("/bin/bash", "-c", "exit 42"), True, "import", ())
+        return replace(plan, stages=(first, second))
+
+
+@needs_sandbox
+def test_deadline_between_stages_preserves_export_without_fabricating_import(
+    tmp_path: Path, pg_bin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = _TwoStages(Path("/usr/bin/true"), frozenset(), (), "two-stage")
+    output = tmp_path / "case"
+
+    # Advance only the workspace clock, once the first command has actually finished.
+    def clock() -> float:
+        return 11.0 if (output / "export.log").exists() else 0.0
+
+    monkeypatch.setattr(isolation, "time", SimpleNamespace(monotonic=clock))
+    with (
+        postgres.cluster(tmp_path, binaries=pg_bin, max_cluster_mib=256) as server,
+        pytest.raises(adapters.CaseError) as caught,
+    ):
+        adapters.run_case(
+            adapter,
+            server,
+            output,
+            max_workspace_mib=8,
+            profile="standard",
+            timeout=10,
+            workload="artists",
+        )
+    error = caught.value
+    assert (error.stage, error.status) == ("import", "timeout")
+    assert isinstance(error.__cause__, isolation.CaseTimeout)
+    assert list(error.measurements) == ["export"]
+    assert error.measurements["export"]["returncode"] == 0
+    assert not (output / "import.log").exists()
+
+
+@needs_sandbox
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        (subprocess.TimeoutExpired("psql", 15), adapters.CaseError),
+        (PermissionError("cannot launch psql"), adapters.InfrastructureError),
+        (KeyboardInterrupt(), KeyboardInterrupt),
+    ],
+    ids=["timeout", "infrastructure", "interrupt"],
+)
+def test_verification_exception_preserves_completed_load_or_interrupt(
+    tmp_path: Path,
+    pg_bin: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: BaseException,
+    expected: type[BaseException],
+) -> None:
+    adapter = discogskit.Discogskit(Path("/usr/bin/true"), frozenset(), (), "empty")
+
+    def fail_query(self: postgres.Database, statement: str) -> str:
+        raise failure
+
+    monkeypatch.setattr(postgres.Database, "query", fail_query)
+    with (
+        postgres.cluster(tmp_path, binaries=pg_bin, max_cluster_mib=256) as server,
+        pytest.raises(expected) as caught,
+    ):
+        adapters.run_case(
+            adapter,
+            server,
+            tmp_path / "case",
+            max_workspace_mib=8,
+            profile="standard",
+            timeout=10,
+            workload="artists",
+        )
+    error = caught.value
+    if isinstance(failure, KeyboardInterrupt):
+        assert error is failure
+        return
+    assert isinstance(error, (adapters.CaseError, adapters.InfrastructureError))
+    assert error.__cause__ is failure
+    assert error.stage == "verification"
+    assert error.status == (
+        "timeout"
+        if isinstance(failure, subprocess.TimeoutExpired)
+        else "infrastructure-error"
+    )
+    assert error.measurements["load"]["returncode"] == 0
+    assert error.measurements["load"]["wall_seconds"] > 0
+
+
+@needs_sandbox
+def test_failed_stage_retains_both_measurements_even_if_workspace_cleanup_fails(
+    tmp_path: Path, pg_bin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    adapter = _TwoStages(Path("/usr/bin/true"), frozenset(), (), "two-stage")
+    output = tmp_path / "case"
+    remove = shutil.rmtree
+
+    def fail_workspace(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path == output / "work":
+            raise PermissionError("cannot remove work")
+        remove(path, *args, **kwargs)
+
+    with postgres.cluster(tmp_path, binaries=pg_bin, max_cluster_mib=256) as server:
+        with (
+            monkeypatch.context() as patch,
+            pytest.raises(adapters.CaseError) as caught,
+        ):
+            patch.setattr(shutil, "rmtree", fail_workspace)
+            adapters.run_case(
+                adapter,
+                server,
+                output,
+                max_workspace_mib=8,
+                profile="standard",
+                timeout=10,
+                workload="artists",
+            )
+        error = caught.value
+        assert (error.stage, error.status) == ("import", "failed")
+        assert error.measurements["export"]["returncode"] == 0
+        assert error.measurements["import"]["returncode"] == 42
+        assert "Workspace cleanup failed: cannot remove work" in error.__notes__
+        assert isinstance(server.cleanup_errors[0], PermissionError)
+        with pytest.raises(BenchmarkError, match="failed cleanup"), server.database():
+            pytest.fail("A dirty workspace must stop the experiment")
+
+
+@needs_sandbox
+def test_zero_exit_without_tables_retains_load_metrics(
+    tmp_path: Path, pg_bin: Path
+) -> None:
+    adapter = discogskit.Discogskit(Path("/usr/bin/true"), frozenset(), (), "empty")
+    with postgres.cluster(tmp_path, binaries=pg_bin, max_cluster_mib=256) as server:
+        with pytest.raises(adapters.CaseError) as caught:
+            adapters.run_case(
+                adapter,
+                server,
+                tmp_path / "empty",
+                max_workspace_mib=8,
+                profile="standard",
+                timeout=10,
+                workload="artists",
+            )
+        error = caught.value
+        assert (error.stage, error.status) == ("verification", "verification-error")
+        assert isinstance(error.__cause__, adapters.VerificationError)
+        assert error.measurements["load"]["returncode"] == 0
+        assert error.measurements["load"]["wall_seconds"] > 0
+
+
+@needs_sandbox
+def test_load_from_a_private_gzip_creates_real_foreign_keys(
+    tmp_path: Path, pg_bin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The checkout's editable install also needs its source. A prepared wheel does not.
+    adapter = discogskit.Discogskit(
+        executable=Path(sys.prefix) / "bin/discogskit",
+        options=frozenset({"--fk"}),
+        readonly=(
+            Path(sys.prefix),
+            Path(sys.base_prefix),
+            Path(__file__).parents[1] / "src",
+        ),
+        tool="discogskit-main",
+    )
+    monkeypatch.setenv("PGSERVICE", "unconfigured")
+    monkeypatch.setenv("PGHOSTADDR", "127.0.0.1")
+    output = tmp_path / "case"
+    with postgres.cluster(tmp_path, binaries=pg_bin, max_cluster_mib=256) as server:
+        measurements = adapters.run_case(
+            adapter,
+            server,
+            output,
+            max_workspace_mib=32,
+            profile="foreign-keys",
+            timeout=45,
+            workload="complete",
+        )
+        assert measurements["load"]["diagnostics"]["leftover_processes"] == 0
+        # A later case must not see any data or credentials from the first.
+        with server.database() as db:
+            assert db.query("SELECT to_regclass('public.artists') IS NULL") == "t"
+    assert sorted(path.name for path in output.iterdir()) == ["load.log"]
+
+
+def test_load_verification_rejects_wrong_ids_and_wrong_profiles(
+    tmp_path: Path, pg_bin: Path
+) -> None:
+    adapter = discogskit.Discogskit(
+        executable=Path(sys.prefix) / "bin/discogskit",
+        options=frozenset({"--pg-unlogged"}),
+        readonly=(),
+        tool="discogskit-stable",
+    )
+    with (
+        postgres.cluster(tmp_path, binaries=pg_bin, max_cluster_mib=256) as server,
+        server.database() as db,
+    ):
+        standard = adapter.plan("artists", "standard", db.dsn)
+        db.query(
+            "CREATE TABLE artists(id int PRIMARY KEY); INSERT INTO artists VALUES (11), (13)"
+        )
+        with pytest.raises(adapters.VerificationError, match="artists"):
+            adapter.verify(standard, db)
+        db.query("UPDATE artists SET id = 12 WHERE id = 13")
+        with pytest.raises(adapters.VerificationError, match="persistence"):
+            adapter.verify(adapter.plan("artists", "unlogged", db.dsn), db)
+        db.query("CREATE TABLE artist_aliases(artist_id int REFERENCES artists(id))")
+        with pytest.raises(adapters.VerificationError, match="foreign keys"):
+            adapter.verify(standard, db)
+
+
+def test_foreign_keys_must_cover_every_root_and_be_enforced_and_validated(
+    tmp_path: Path, pg_bin: Path
+) -> None:
+    adapter = discogskit.Discogskit(
+        Path(sys.prefix) / "bin/discogskit",
+        frozenset({"--fk", "--pg-unlogged"}),
+        (),
+        "discogskit-main",
+    )
+    with (
+        postgres.cluster(tmp_path, binaries=pg_bin, max_cluster_mib=256) as server,
+        server.database() as db,
+    ):
+        plan = adapter.plan("complete", "foreign-keys", db.dsn)
+        db.query("""
+            CREATE TABLE artists(id int PRIMARY KEY);
+            CREATE TABLE labels(id int PRIMARY KEY);
+            CREATE TABLE masters(id int PRIMARY KEY);
+            CREATE TABLE releases(id int PRIMARY KEY);
+            INSERT INTO artists VALUES (11), (12);
+            INSERT INTO labels VALUES (21), (22);
+            INSERT INTO masters VALUES (31);
+            INSERT INTO releases VALUES (41);
+            CREATE TABLE artist_aliases(artist_id int);
+            ALTER TABLE artist_aliases ADD CONSTRAINT link FOREIGN KEY (artist_id)
+                REFERENCES artists(id) NOT VALID
+        """)
+        with pytest.raises(adapters.VerificationError, match="Unexpected foreign keys"):
+            adapter.verify(adapter.plan("complete", "standard", db.dsn), db)
+        with pytest.raises(adapters.VerificationError, match="to artists"):
+            adapter.verify(plan, db)
+        db.query("ALTER TABLE artist_aliases VALIDATE CONSTRAINT link")
+        with pytest.raises(adapters.VerificationError, match="to labels"):
+            adapter.verify(plan, db)
+        db.query("""
+            CREATE TABLE label_sublabels(label_id int REFERENCES labels(id));
+            CREATE TABLE master_artists(master_id int REFERENCES masters(id));
+            CREATE TABLE release_tracks(release_id int REFERENCES releases(id) NOT ENFORCED)
+        """)
+        with pytest.raises(adapters.VerificationError, match="to releases"):
+            adapter.verify(plan, db)
+    with (
+        postgres.cluster(tmp_path, binaries=pg_bin, max_cluster_mib=256) as server,
+        server.database() as db,
+    ):
+        db.query("""
+            CREATE UNLOGGED TABLE artists(id int PRIMARY KEY);
+            INSERT INTO artists VALUES (11), (12);
+            CREATE UNLOGGED TABLE artist_aliases(artist_id int);
+            ALTER TABLE artist_aliases ADD FOREIGN KEY (artist_id) REFERENCES artists(id) NOT VALID
+        """)
+        with pytest.raises(adapters.VerificationError, match="Unexpected foreign keys"):
+            adapter.verify(adapter.plan("artists", "unlogged", db.dsn), db)
+
+
+def test_cluster_rejects_an_insufficient_storage_budget(
+    tmp_path: Path, pg_bin: Path
+) -> None:
+    with (
+        pytest.raises(BenchmarkError, match="storage limit"),
+        postgres.cluster(tmp_path, binaries=pg_bin, max_cluster_mib=1),
+    ):
+        pytest.fail("an oversized cluster must not start")
+    assert not any(tmp_path.iterdir())
+
+
+def test_cleanup_error_does_not_replace_the_stage_failure(
+    tmp_path: Path, pg_bin: Path
+) -> None:
+    with postgres.cluster(tmp_path, binaries=pg_bin, max_cluster_mib=256) as server:
+        with (
+            pytest.raises(ValueError, match="import failed") as caught,
+            server.database() as db,
+        ):
+            # Leave a real dependency outside the disposable database so DROP ROLE fails.
+            server._sql("postgres", f"GRANT CREATE ON SCHEMA public TO {db.user}")
+            raise ValueError("import failed")
+        assert len(server.cleanup_errors) == 1
+        assert db.user in str(server.cleanup_errors[0])
+        assert str(server.cleanup_errors[0]) in caught.value.__notes__[0]
+        with pytest.raises(BenchmarkError, match="failed cleanup"), server.database():
+            pytest.fail("a dirty cluster must not accept another case")
+    assert not any(tmp_path.iterdir())
+
+
+def test_interruption_after_monitor_submission_stops_worker_and_server(
+    tmp_path: Path, pg_bin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workers: list[Future[None]] = []
+    allocated = metrics._allocated_bytes
+    supervisor = threading.current_thread()
+    samples = 0
+
+    def bounded_sample(path: Path) -> int:
+        # A regression would leave shutdown waiting for the worker forever.
+        nonlocal samples
+        if threading.current_thread() is not supervisor:
+            samples += 1
+            if samples == 5:
+                raise TimeoutError("monitor still running after interruption")
+        return allocated(path)
+
+    def interrupt(worker: Future[None], callback: object) -> None:
+        workers.append(worker)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(metrics, "_allocated_bytes", bounded_sample)
+    monkeypatch.setattr(Future, "add_done_callback", interrupt)
+    with (
+        pytest.raises(KeyboardInterrupt),
+        postgres.cluster(tmp_path, binaries=pg_bin, max_cluster_mib=256),
+    ):
+        pytest.fail("startup was interrupted")
+    (worker,) = workers
+    assert worker.done() and worker.exception() is None
+    assert not any(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("client_failure", [False, True], ids=["status", "exception"])
+@pytest.mark.parametrize("overflow", [True, False], ids=["overflow", "scan-error"])
+def test_storage_monitor_stops_live_server_and_prevents_cleanup_sql(
+    tmp_path: Path,
+    pg_bin: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    overflow: bool,
+    client_failure: bool,
+) -> None:
+    # Change just the filesystem reading, after startup. Never fill the actual disk.
+    active = threading.Event()
+    allocated = metrics._allocated_bytes
+
+    def sample(path: Path) -> int:
+        if not active.is_set():
+            return allocated(path)
+        if overflow:
+            return 256 * 1024**2 + 1
+        raise OSError("cannot sample cluster")
+
+    monkeypatch.setattr(metrics, "_allocated_bytes", sample)
+    expected = postgres.StorageLimit if overflow else BenchmarkError
+    reason = (
+        "storage limit" if overflow else "storage monitor failed: cannot sample cluster"
+    )
+    with (
+        pytest.raises(expected, match=reason) as cluster_error,
+        postgres.cluster(tmp_path, binaries=pg_bin, max_cluster_mib=256) as server,
+        pytest.raises(expected, match=reason) as case_error,
+        server.database() as db,
+    ):
+        active.set()
+        server._server.wait(timeout=5)
+        if client_failure:
+            raise ConnectionError("client lost its connection")
+    assert cluster_error.value is case_error.value
+    if client_failure:
+        assert isinstance(case_error.value.__context__, ConnectionError)
+    else:
+        assert case_error.value.__context__ is None
+    if not overflow:
+        assert isinstance(case_error.value.__cause__, OSError)
+    assert not server.cleanup_errors
+    assert not db.socket.parent.exists()
+    assert not any(tmp_path.iterdir())

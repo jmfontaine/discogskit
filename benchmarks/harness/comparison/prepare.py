@@ -106,6 +106,35 @@ def runtime() -> dict[str, str]:
     }
 
 
+def prepared_directory(directory: Path) -> Path:
+    directory = directory.resolve(strict=True)
+    marker = directory / MARKER
+    if marker.is_symlink() or not marker.is_file():
+        raise ValueError(
+            "Not a prepared comparison directory; run 'just study prepare' first"
+        )
+    return directory
+
+
+def verify(directory: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Verify a frozen installation once before probing or running any of its tools."""
+    manifest = results.read(directory / "tools.json")
+    for name in ("pins", "plan", "sources"):
+        if sha256(directory / f"{name}.json") != manifest[f"{name}_sha256"]:
+            raise ValueError(f"{name}.json changed after preparation")
+    pins = results.read(directory / "pins.json")
+    spec = results.read(directory / "plan.json")["spec"]
+    sources.validate(spec)
+    sources.check_sources(spec["tools"], pins["sources"])
+    if not runtime().items() <= pins["runtime"].items():
+        raise ValueError("Platform or Python interpreter changed after preparation")
+    if tree_hash(directory / "installed") != manifest["installed_sha256"]:
+        raise ValueError("Installed tools changed after preparation")
+    if spec["tools"] != pins["tools"]:
+        raise ValueError("Prepared tools differ from the experiment")
+    return spec["execution"], pins
+
+
 def _environment(home: Path) -> dict[str, str]:
     return {
         "GIT_CONFIG_GLOBAL": os.devnull,
