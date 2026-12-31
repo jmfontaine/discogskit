@@ -7,8 +7,32 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
+import yaml
 
-from benchmarks.harness.comparison import adapters, discogskit, fixtures
+from benchmarks.harness.comparison import adapters, discogskit, experiment, fixtures
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("profiles", ["standard", "standard"]),
+        ("max_runs", True),
+        ("timeout_seconds", 0),
+        ("max_cluster_mib", 999999),
+        ("tools", ["untrusted.py"]),
+        ("sql", "SELECT 1"),
+    ],
+)
+def test_execution_selection_cannot_inject_commands_or_disable_limits(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    spec = experiment.load(Path("benchmarks/experiments/comparison-postgresql.yaml"))
+    target = spec["execution"] if field in spec["execution"] else spec
+    target[field] = value
+    path = tmp_path / "spec.yaml"
+    path.write_text(yaml.safe_dump(spec))
+    with pytest.raises(ValueError):
+        experiment.load(path)
 
 
 def _adapter(rows: str) -> discogskit.Discogskit:

@@ -38,6 +38,21 @@ def main() -> int:
     commands.add_parser(
         "smoke", help="Check installed comparison subjects in offline sandboxes"
     ).add_argument("directory", type=Path)
+    compare = commands.add_parser(
+        "compare", help="Exercise prepared tools on small PostgreSQL fixtures"
+    )
+    compare.add_argument("experiment", type=Path)
+    compare.add_argument("--tools", required=True, type=Path)
+    compare.add_argument("--pg-bin", type=Path, help="PostgreSQL 18 binary directory")
+    destination = compare.add_mutually_exclusive_group(required=True)
+    destination.add_argument(
+        "--output", type=Path, help="New private results directory"
+    )
+    destination.add_argument(
+        "--plan-only",
+        action="store_true",
+        help="Preview without executing any subjects",
+    )
     screen = commands.add_parser(
         "gzip", help="Qualify gzip decoders and measure warmed-input decoding"
     )
@@ -96,6 +111,14 @@ def main() -> int:
             from .harness.comparison.smoke import smoke
 
             return int(not smoke(args.directory))
+        elif args.command == "compare":
+            from .harness.comparison.runner import compare as run_comparison
+
+            return int(
+                not run_comparison(
+                    args.experiment, args.tools, args.output, binaries=args.pg_bin
+                )
+            )
         elif args.command == "gzip":
             from .harness.gzip.screen import screen_decoders
 

@@ -23,6 +23,7 @@ from benchmarks.harness.comparison import (
     isolation,
     postgres,
     prepare,
+    xml2db,
 )
 from tests.conftest import require_or_skip
 
@@ -546,6 +547,44 @@ class _TwoStages(discogskit.Discogskit):
 
 
 @needs_sandbox
+def test_script_error_stops_before_the_next_statement_and_retains_evidence(
+    tmp_path: Path, pg_bin: Path
+) -> None:
+    script = tmp_path / "upstream.sql"
+    script.write_text("SELECT 1 / 0;\nSELECT 'reached final statement';\n")
+
+    class Script(discogskit.Discogskit):
+        def plan(self, workload: str, profile: str, dsn: str) -> adapters.Plan:
+            stage = adapters.Stage(
+                command=(),
+                database=True,
+                name="create-tables",
+                readonly=(script,),
+                resolve=lambda work, db: xml2db.Xml2db._sql_command(script, work, db),
+            )
+            return replace(super().plan(workload, profile, dsn), stages=(stage,))
+
+    output = tmp_path / "case"
+    with (
+        postgres.cluster(tmp_path, binaries=pg_bin, max_cluster_mib=256) as server,
+        pytest.raises(adapters.CaseError) as caught,
+    ):
+        adapters.run_case(
+            Script(Path("/usr/bin/true"), frozenset(), (), "script"),
+            server,
+            output,
+            max_workspace_mib=8,
+            profile="standard",
+            timeout=10,
+            workload="artists",
+        )
+    assert caught.value.status == "sql-error"
+    assert caught.value.measurements["create-tables"]["returncode"] == 3
+    log = (output / "create-tables.log").read_text()
+    assert "division by zero" in log and "reached final statement" not in log
+
+
+@needs_sandbox
 def test_deadline_between_stages_preserves_export_without_fabricating_import(
     tmp_path: Path, pg_bin: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -659,7 +698,7 @@ def test_failed_stage_retains_both_measurements_even_if_workspace_cleanup_fails(
                 workload="artists",
             )
         error = caught.value
-        assert (error.stage, error.status) == ("import", "failed")
+        assert (error.stage, error.status) == ("import", "execution-error")
         assert error.measurements["export"]["returncode"] == 0
         assert error.measurements["import"]["returncode"] == 42
         assert "Workspace cleanup failed: cannot remove work" in error.__notes__
@@ -705,17 +744,29 @@ def test_load_from_a_private_gzip_creates_real_foreign_keys(
     monkeypatch.setenv("PGSERVICE", "unconfigured")
     monkeypatch.setenv("PGHOSTADDR", "127.0.0.1")
     output = tmp_path / "case"
+    observations: dict[str, Any] = {}
     with postgres.cluster(tmp_path, binaries=pg_bin, max_cluster_mib=256) as server:
         measurements = adapters.run_case(
             adapter,
             server,
             output,
             max_workspace_mib=32,
+            observations=observations,
             profile="foreign-keys",
             timeout=45,
             workload="complete",
         )
         assert measurements["load"]["diagnostics"]["leftover_processes"] == 0
+        assert observations["database_bytes"] > 0
+        assert observations["wall_seconds"] >= measurements["load"]["wall_seconds"] > 0
+        assert (
+            observations["peak_workspace_bytes"]
+            >= observations["final_workspace_bytes"]
+            > 0
+        )
+        serialized = json.dumps(observations)
+        assert "postgresql://" not in serialized and str(tmp_path) not in serialized
+        assert "loader_" not in serialized and str(sys.prefix) not in serialized
         # A later case must not see any data or credentials from the first.
         with server.database() as db:
             assert db.query("SELECT to_regclass('public.artists') IS NULL") == "t"

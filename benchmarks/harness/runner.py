@@ -42,6 +42,7 @@ def _revision() -> dict[str, str]:
         "src/discogskit",
         "benchmarks",
         "benchmarks/harness",
+        "benchmarks/harness/comparison",
         "benchmarks/harness/gzip",
     ):
         pattern = "**/*.py" if directory.startswith("src/") else "*.py"
