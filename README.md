@@ -961,8 +961,9 @@ The checks compare values and relationships, not table counts across different s
 preserve duplicates and distinguish missing from empty text. Each run's `inspection.json` records
 the actual indexes and constraints when inspection was reached. The foreign-key profile uses
 ordinary and unusual synthetic records plus a dangling reference. The verdict applies to those
-cases only, not to arbitrary extracts that can omit referenced entities. A database constraint
-error counts as a rejection. An unhandled exporter exception counts as a crash.
+cases only, not to arbitrary extracts that can omit referenced entities. A database input error
+that identifies the tested defect counts as a rejection. An unhandled exporter exception counts
+as a crash.
 Keep the `samples/` directory and raw logs private. The samples are not a validation of entire archives.
 
 #### Screening gzip decoders
