@@ -1111,6 +1111,28 @@ subset for screening and `--dataset full=DIR` for all four complete dumps from a
 `--pricing-report FILE` to compare the planned usage with a priced AWS Pricing Calculator JSON report.
 The ceilings apply to one pass, not retries, and are not a spending cap.
 
+For the [release regression](#measuring-postgresql-release-regressions), plan one worker:
+
+```shell
+just aws-bench plan c1 --account-id ACCOUNT --dataset subset=SUBSET --pricing-report FILE
+```
+
+Check the [source pins](benchmarks/aws/c1-sources.json) in the plan. The worker prepares those
+commits, including xml2db for its fixtures, without resolving branch heads. It runs 15 qualification
+cases and up to 12 subset loads on one `m8i.xlarge`. PostgreSQL runs on the same host, not as a
+separate service. The four-hour host limit includes preparation. With the guard allowance, approve
+at most one instance, 5.5 instance-hours and 128 GiB of gp3. C1 refuses a high estimate over $1.31
+and does not allow `--retry`. This checks the estimate, not the bill.
+
+Collect `release-regression/summary.md` and `summary.json` with the plan, qualification, PostgreSQL
+inventory and run results. A partial upload without a completed summary and a successful worker
+status is not a comparison. The host uploads after qualification and each block, not during a load.
+If the worker stops early, check the stage in `status.json`, `prepare-failure.json` for a failed
+installation, or the reasons in `summary.json` for an aborted experiment. The `sandbox` stage tests
+Bubblewrap as the worker before downloading the subset. On Ubuntu 24.04 it can add a
+[per-executable user namespace rule](https://documentation.ubuntu.com/release-notes/24.04#unprivileged-user-namespace-restrictions)
+for `/usr/bin/bwrap` without disabling AppArmor system-wide.
+
 For the gzip screen, plan both datasets together:
 
 ```shell

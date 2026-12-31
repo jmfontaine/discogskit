@@ -1,0 +1,9 @@
+{
+  "sources": {
+    "discogskit-main": {"commit": "019d69fc47a178f9c3abef6dffa685f2eeb9409b", "ref": "main"},
+    "discogskit-previous": {"commit": "d8bef79977c3898800875cce149fe2d40e1b7457", "ref": "v0.1.0"},
+    "discogskit-stable": {"commit": "2735030c2a39c81665798b4163cca5b19fee2401", "ref": "v0.2.0"},
+    "xml2db": {"commit": "f9689eb9f683630f3bf97252c0389f0e37bfb497", "ref": "HEAD"}
+  },
+  "tools": ["discogskit-stable", "discogskit-previous", "discogskit-main", "xml2db-python"]
+}

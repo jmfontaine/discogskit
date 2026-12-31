@@ -1,0 +1,5 @@
+# xml2db supplies the upstream release fixtures for qualification, not a timed subject.
+tools: [discogskit-stable, discogskit-previous, discogskit-main, xml2db-python]
+execution:
+  timeout_seconds: 60
+  max_workspace_mib: 64

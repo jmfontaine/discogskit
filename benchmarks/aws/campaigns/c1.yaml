@@ -1,0 +1,11 @@
+# One pass, including on-host qualification. Keep the pilot's worker, setup and guard limits.
+amis: # Ubuntu 24.04, serial 20261218, us-east-2.
+  x86_64: ami-09534b9ecd474ef3d
+max_concurrent_hosts: 1
+phases:
+  regression:
+    dataset: subset
+    experiments: [release-regression]
+    instance_types: [m8i.xlarge]
+    max_runtime_minutes: 240
+    volume_gib: 128

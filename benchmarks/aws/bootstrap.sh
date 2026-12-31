@@ -103,10 +103,18 @@ mount_data_volume() {
 install_postgres() {
     local conf=/etc/postgresql/18/main/conf.d/discogskit.conf
     mount_data_volume
-    mkdir -p "$VOLUME/postgresql" /var/lib/postgresql
-    mount --bind "$VOLUME/postgresql" /var/lib/postgresql
+    if [[ ${EXPERIMENTS:-} != release-regression ]]; then
+        mkdir -p "$VOLUME/postgresql" /var/lib/postgresql
+        mount --bind "$VOLUME/postgresql" /var/lib/postgresql
+    fi
     apt_install postgresql-common
     /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+    if [[ ${EXPERIMENTS:-} == release-regression ]]; then
+        # Only binaries. The harness owns a private socket-only cluster on the data volume.
+        echo "create_main_cluster = false" >>/etc/postgresql-common/createcluster.conf
+        apt_install postgresql-18 apparmor bubblewrap git
+        return
+    fi
     apt_install postgresql-18
     chown postgres:postgres /var/lib/postgresql
     echo "track_io_timing = on" >"$conf"
@@ -217,11 +225,42 @@ for item in read_manifest(Path(sys.argv[1]), verify=False)["files"]:
     done
 }
 
+# Ubuntu 24.04 restricts unprivileged user namespaces. Try the distribution policy first.
+# If needed, allow only the packaged sandbox executable, never turn off the host restriction.
+check_sandbox() {
+    local -a probe=(runuser -u bench -- /usr/bin/bwrap --unshare-all --die-with-parent --as-pid-1
+        --ro-bind / / -- /usr/bin/true)
+    if "${probe[@]}"; then
+        return
+    fi
+    [[ $(sysctl -n kernel.apparmor_restrict_unprivileged_userns) == 1 ]] || return 1
+    # Add, not replace: a conflicting policy must stop the experiment.
+    apparmor_parser --add <<'PROFILE'
+abi <abi/4.0>,
+include <tunables/global>
+/usr/bin/bwrap flags=(unconfined) {
+    userns,
+}
+PROFILE
+    "${probe[@]}"
+}
+
+# Only the reviewed commits from the verified app archive. No branch resolution, .NET build or database login.
+prepare_regression() {
+    systemd-run --unit="$UNIT-prepare" --wait --pipe --collect --quiet --working-directory="$APP" \
+        --property=User=bench --property=RuntimeMaxSec=1800 --property=NoNewPrivileges=yes \
+        --property="IPAddressDeny=169.254.169.254 fd00:ec2::254" \
+        --setenv=HOME="$DATA/home" --setenv=TMPDIR="$DATA/tmp" \
+        "$APP/.venv/bin/python" -m benchmarks.study prepare benchmarks/experiments/regression-tools.yaml \
+        --sources benchmarks/aws/c1-sources.json --output "$DATA/tmp/tools"
+}
+
 worker() {
-    local name ok output seconds_left password gzip_screen=false
+    local name ok output seconds_left password gzip_screen=false regression=false
     local -a experiments groups=(--group benchmark) inputs=() study
     remote_dsn=""
     [[ $EXPERIMENTS != gzip-decode ]] || gzip_screen=true
+    [[ $EXPERIMENTS != release-regression ]] || regression=true
 
     if $gzip_screen; then
         stage=scratch
@@ -234,8 +273,10 @@ worker() {
         stage=postgres
         report running
         install_postgres
-        psql_admin -c "CREATE ROLE bench LOGIN"
-        create_database
+        if ! $regression; then
+            psql_admin -c "CREATE ROLE bench LOGIN"
+            create_database
+        fi
     fi
     start_telemetry
 
@@ -249,18 +290,37 @@ worker() {
     )
     chmod +x "$APP/benchmarks/aws/upload.sh"
 
-    stage=dataset
-    report running
     mkdir -p "$DATA/results" "$DATA/tmp"
     useradd --system --user-group --create-home --home-dir "$DATA/home" --shell /usr/sbin/nologin bench
+    if $regression; then
+        stage=sandbox
+        report running
+        check_sandbox
+    fi
+    stage=dataset
+    report running
     fetch_dataset "$DATASET_PREFIX" "$DATA/dataset"
     if $gzip_screen; then
         fetch_dataset "${ADDITIONAL_DATASET_PREFIX:?missing full dataset}" "$DATA/full"
     fi
     # Input and code stay root-owned. In particular, root invokes upload.sh after the unit exits.
     chown bench:bench "$DATA/results" "$DATA/tmp"
-    echo "bench ALL=(root) NOPASSWD: /usr/bin/tee /proc/sys/vm/drop_caches" >/etc/sudoers.d/discogskit-bench
-    chmod 440 /etc/sudoers.d/discogskit-bench
+    if $regression; then
+        stage=prepare
+        report running
+        # Keep dependency diagnostics out of the uploaded bootstrap log.
+        if ! prepare_regression >"$VOLUME/prepare.log" 2>&1; then
+            # Preparation writes a bounded, scrubbed diagnostic separate from its private build log.
+            local failure="$DATA/tmp/tools/failure.json"
+            if [[ -f $failure && ! -L $failure ]]; then
+                aws s3 cp --only-show-errors "$failure" "$RESULTS_URI/prepare-failure.json"
+            fi
+            return 1
+        fi
+    else
+        echo "bench ALL=(root) NOPASSWD: /usr/bin/tee /proc/sys/vm/drop_caches" >/etc/sudoers.d/discogskit-bench
+        chmod 440 /etc/sudoers.d/discogskit-bench
+    fi
 
     if [[ -n $REMOTE_HOST ]]; then
         stage=remote-database
@@ -289,14 +349,23 @@ worker() {
         fi
         output=$DATA/results/$name
         ok=true
-        if $gzip_screen; then
+        if $regression; then
+            study=(regression "benchmarks/experiments/$name.yaml" --dataset "$DATA/dataset"
+                --tools "$DATA/tmp/tools" --pg-bin /usr/lib/postgresql/18/bin)
+        elif $gzip_screen; then
             # The dumps the manifest lists, which the screen checks against the subset.json beside them.
             study=(gzip "benchmarks/experiments/$name.yaml" "${inputs[@]}")
         else
             study=(run "benchmarks/experiments/$name.yaml" --dataset "$DATA/dataset")
         fi
-        run_experiment "$seconds_left" "$APP/.venv/bin/python" -m benchmarks.study "${study[@]}" \
-            --output "$output" || ok=false
+        # Keep any exception text from database or XML inspection out of the bootstrap upload.
+        if $regression; then
+            run_experiment "$seconds_left" "$APP/.venv/bin/python" -m benchmarks.study "${study[@]}" \
+                --output "$output" >"$VOLUME/regression.log" 2>&1 || ok=false
+        else
+            run_experiment "$seconds_left" "$APP/.venv/bin/python" -m benchmarks.study "${study[@]}" \
+                --output "$output" || ok=false
+        fi
         # Between experiments, so outside any timed run.
         if [[ -d $output ]]; then
             DKBENCH_RESULTS_URI=$RESULTS_URI "$APP/benchmarks/aws/upload.sh" "$output" || ok=false
