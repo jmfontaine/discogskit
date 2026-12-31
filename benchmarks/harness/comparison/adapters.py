@@ -235,6 +235,15 @@ def _execute_stage(
     return _launch(workspace, command, log, readonly, db if stage.database else None)
 
 
+@dataclass(frozen=True)
+class ReleaseLoad:
+    """A file-backed standard load. Its verifier must check the full archive, not the adapter fixture."""
+
+    archive: Path
+    digest: str
+    verify: Callable[[Plan, postgres.Database], None]
+
+
 def run_case(
     adapter: Adapter,
     server: postgres.Cluster,
@@ -245,6 +254,7 @@ def run_case(
     observations: dict[str, Any] | None = None,
     probe: Callable[[Plan, postgres.Database], None] | None = None,
     profile: str,
+    release: ReleaseLoad | None = None,
     timeout: int,
     workload: str,
 ) -> dict[str, dict[str, Any]]:
@@ -279,8 +289,16 @@ def run_case(
             work, max_workspace_mib=max_workspace_mib, timeout=timeout
         )
         # Private writable siblings for XML, locks and cache markers. No reused decompression.
-        for dump in plan.inputs:
-            (workspace.path / dump.filename).write_bytes(dump.payload)
+        if release is not None:
+            if workload != "releases" or profile != "standard" or inputs or probe:
+                raise AdapterError("Expected only a standard release archive")
+            staged = workspace.path / plan.inputs[0].filename
+            shutil.copyfile(release.archive, staged)
+            if prepare.sha256(staged) != release.digest:
+                raise VerificationError("Staged archive differs from the manifest")
+        else:
+            for dump in plan.inputs:
+                (workspace.path / dump.filename).write_bytes(dump.payload)
         with server.measure(observations):
             for stage in plan.stages:
                 log = output / f"{stage.name}.log"
@@ -314,18 +332,27 @@ def run_case(
                     )
         with _retain_measurements("verification", measurements):
             observations["final_workspace_bytes"] = metrics._allocated_bytes(work)
-            for dump in plan.inputs:
-                path = workspace.path / dump.filename
+            if release is not None:
                 if (
-                    path.is_symlink()
-                    or not path.is_file()
-                    or path.stat().st_size != len(dump.payload)
-                    or path.read_bytes() != dump.payload
+                    staged.is_symlink()
+                    or not staged.is_file()
+                    or prepare.sha256(staged) != release.digest
                 ):
-                    raise VerificationError(f"Input changed: {dump.filename}")
-            if probe:
-                probe(plan, db)
-            adapter.verify(plan, db)
+                    raise VerificationError("Input changed during release load")
+                release.verify(plan, db)
+            else:
+                for dump in plan.inputs:
+                    path = workspace.path / dump.filename
+                    if (
+                        path.is_symlink()
+                        or not path.is_file()
+                        or path.stat().st_size != len(dump.payload)
+                        or path.read_bytes() != dump.payload
+                    ):
+                        raise VerificationError(f"Input changed: {dump.filename}")
+                if probe:
+                    probe(plan, db)
+                adapter.verify(plan, db)
             try:
                 observations["database_bytes"] = int(
                     db.query("SELECT pg_database_size(current_database())")

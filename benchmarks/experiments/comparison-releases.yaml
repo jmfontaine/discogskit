@@ -1,0 +1,12 @@
+# Recheck all five native workflows before selecting subjects for release timing.
+tools: [discogskit-stable, discogskit-previous, discogskit-main, xml2db-python, xml2db-dotnet]
+workloads: [releases]
+profiles: [standard]
+execution:
+  max_runs: 25
+  max_seconds: 300
+  timeout_seconds: 60
+  max_gz_mib: 32
+  max_xml_mib: 64
+  max_workspace_mib: 512
+  max_cluster_mib: 2048

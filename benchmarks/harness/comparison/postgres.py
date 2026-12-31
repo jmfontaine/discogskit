@@ -54,7 +54,14 @@ class Database:
         query = urlencode({"host": str(self.socket.parent), "port": _PORT})
         return f"postgresql://{self.user}@/{_NAME}?{query}"
 
-    def _execute(self, home: Path, statement: str, *, export: bool = False) -> str:
+    def _execute(
+        self,
+        home: Path,
+        statement: str,
+        *,
+        export: bool = False,
+        timeout: int = _TIMEOUT,
+    ) -> str:
         command = [
             str(self.psql),
             "-XAtw",
@@ -85,16 +92,18 @@ class Database:
                 "PATH": os.defpath,
                 "PGPASSWORD": self.password,
             },
-            timeout=_TIMEOUT,
+            timeout=timeout,
         )
 
-    def query(self, statement: str) -> str:
+    def query(self, statement: str, *, timeout: int = _TIMEOUT) -> str:
         """Run a harness query on a fresh loader connection, never inheriting libpq settings."""
         with tempfile.TemporaryDirectory(dir=self.socket.parent) as home:
-            return self._execute(Path(home), statement)
+            return self._execute(Path(home), statement, timeout=timeout)
 
-    def rows(self) -> dict[str, list[dict[str, Any]]]:
-        """Read small qualification databases only, not performance workloads."""
+    def rows(
+        self, *, release_ids: tuple[int, ...] | None = None, timeout: int = _TIMEOUT
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Read a small qualification database or a bounded sample of a release load."""
         names = self.query(
             "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename"
         ).splitlines()
@@ -105,12 +114,22 @@ class Database:
         ):
             raise ValueError("Unexpected public table inventory")
         tables: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
-        selects = [
-            f'''SELECT json_build_array('{name}', row_to_json(t)) FROM public."{name}" AS t'''
-            for name in names
-        ]
+        selects = []
+        ids = None
+        if release_ids is not None:
+            if not release_ids or not all(type(i) is int for i in release_ids):
+                raise ValueError("Expected integer release IDs")
+            ids = ",".join(map(str, release_ids))
+        for name in names:
+            statement = f'''SELECT json_build_array('{name}', row_to_json(t)) FROM public."{name}" AS t'''
+            if ids is not None:
+                key = "id" if name == "releases" else "release_id"
+                statement += f" WHERE t.{key} IN ({ids})"
+            selects.append(statement)
         with tempfile.TemporaryDirectory(dir=self.socket.parent) as home:
-            self._execute(Path(home), " UNION ALL ".join(selects), export=True)
+            self._execute(
+                Path(home), " UNION ALL ".join(selects), export=True, timeout=timeout
+            )
             with Path(home, "rows.jsonl").open(encoding="utf-8") as stream:
                 for line in stream:
                     table, row = json.loads(line)

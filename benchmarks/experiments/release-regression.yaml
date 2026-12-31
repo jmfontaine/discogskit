@@ -1,0 +1,10 @@
+# C1: one private PostgreSQL server, one release subset, three pinned builds.
+dataset_sha256: 267748f100c583ea2bddaf27648e4f392e7ee3c7ec8f465ad195874b1519ccbd
+records: 1000000
+execution:
+  max_cluster_mib: 49152
+  max_gz_mib: 1024
+  max_seconds: 10800
+  max_workspace_mib: 8192
+  max_xml_mib: 6144
+  timeout_seconds: 900

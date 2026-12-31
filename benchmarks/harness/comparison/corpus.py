@@ -527,12 +527,12 @@ def _sample(path: Path, entity: str, limit: int) -> tuple[Dump, dict[str, Any]]:
 
 
 def extracts(
-    directory: Path, *, upstream: bool
+    directory: Path, *, upstream: bool, releases_only: bool = False
 ) -> tuple[tuple[Dump, ...], dict[str, Any]]:
     """Sample one dump per entity: upstream's ``.xml`` fixtures, or local ``.xml.gz`` dumps."""
     suffix = "xml" if upstream else "xml.gz"
     paths = {}
-    for entity in ENTITIES:
+    for entity in ("releases",) if releases_only else ENTITIES:
         found = sorted(directory.glob(f"discogs_*_{entity}.{suffix}"))
         if len(found) != 1:
             raise ValueError(
@@ -540,7 +540,7 @@ def extracts(
             )
         paths[entity] = found[0]
     if len({path.name.split("_")[1] for path in paths.values()}) != 1:
-        raise ValueError("Qualification requires all four dumps from the same date")
+        raise ValueError("Qualification requires dumps from the same date")
     samples = [
         _sample(path, entity, _LIMITS[upstream]) for entity, path in paths.items()
     ]
