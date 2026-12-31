@@ -1,7 +1,7 @@
 """Run the comparison matrix once and keep its evidence, including when it stops early.
 
 ``completed`` means a tool ran and passed the basic verification, not that its output is qualified. Nothing here ranks
-tools. The artifacts are publishable, except the raw ``*.log`` files and adapter configuration in each run directory.
+tools. Keep raw process logs private. Temporary connection settings are removed during cleanup.
 """
 
 from __future__ import annotations
@@ -428,7 +428,7 @@ def _save_report(output: Path, report: dict[str, Any]) -> None:
         "`completed` means the workflow ran and passed basic verification, not that it is qualified.",
         "Measurements are diagnostics, not a ranking. Client and PostgreSQL memory peaks are not combined.",
         "Upstream SQL scripts run through `psql` with `ON_ERROR_STOP=1`.",
-        "Logs and configuration in the run directories are private: don't publish them.",
+        "Keep raw logs and any input samples private. Publish only the reviewed reports.",
         "",
         "| Run | Tool | Profile | Workload | Status | Stage | Seconds | Database bytes |",
         "|---|---|---|---|---|---|---|---|",
