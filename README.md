@@ -966,6 +966,34 @@ that identifies the tested defect counts as a rejection. An unhandled exporter e
 as a crash.
 Keep the `samples/` directory and raw logs private. The samples are not a validation of entire archives.
 
+#### Measuring PostgreSQL release regressions
+
+Use the installation from `prepare` above. To recheck eligibility for just the standard release
+workload, use [comparison-releases.yaml](benchmarks/experiments/comparison-releases.yaml) with
+`compare --qualify DUMPS`. The regression itself compares discogskit builds, not other tools.
+
+```shell
+just study regression benchmarks/experiments/release-regression.yaml \
+  --tools benchmarks/output/tools --dataset SUBSET --output benchmarks/output/regression
+```
+
+`SUBSET` must match the pinned million-release December 2026 manifest. The harness checks both
+checksums and every ID, then repeats the small release qualification on the measurement host,
+including the upstream fixtures and a sample of the subset. Only qualified stable and `main`
+builds can be compared. The preceding release is a separate historical reference.
+
+Each build loads a fresh, checksum-verified copy of the gzip file once to warm up and three more
+times in rotating order. No XML is reused. Wall time starts at launch and includes decompression,
+loading and indexing. Staging, creating the empty database and validation are outside the clock.
+After each load the harness checks objects, all release IDs, orphan rows and the values and links
+of 100 releases spread across the subset. It compares fingerprints of every table between stable
+and `main` and within each build. Identical errors outside the sample can escape detection.
+
+Read `summary.md` for paired time savings, spread and resource use. A failed check stops the
+experiment without a speedup. `plan.json` identifies the inputs and builds; `runs/` contains
+measurements and validation results. Keep `private/` on the measurement host. Use a new output
+directory for each run.
+
 #### Screening gzip decoders
 
 Run the [decoder screen](benchmarks/experiments/gzip-decode.yaml) in a separate environment, with GNU gzip

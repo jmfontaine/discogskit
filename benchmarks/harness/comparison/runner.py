@@ -424,6 +424,8 @@ def _failure(exc: Exception) -> tuple[str, bool]:
         return exc.status, isinstance(exc, adapters.InfrastructureError)
     if isinstance(exc, isolation.CaseTimeout):
         return "timeout", False
+    if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+        return "timeout", True
     if isinstance(exc, adapters.Unsupported):
         return "unsupported", False
     if isinstance(exc, adapters.AdapterError):

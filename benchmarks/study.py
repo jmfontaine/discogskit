@@ -59,6 +59,16 @@ def main() -> int:
         action="store_true",
         help="Preview without executing any subjects",
     )
+    regression = commands.add_parser(
+        "regression", help="Compare pinned discogskit builds on a release subset"
+    )
+    regression.add_argument("experiment", type=Path)
+    regression.add_argument("--dataset", required=True, type=Path)
+    regression.add_argument("--tools", required=True, type=Path)
+    regression.add_argument("--output", required=True, type=Path)
+    regression.add_argument(
+        "--pg-bin", type=Path, help="PostgreSQL 18 binary directory"
+    )
     screen = commands.add_parser(
         "gzip", help="Qualify gzip decoders and measure warmed-input decoding"
     )
@@ -127,6 +137,18 @@ def main() -> int:
                     args.output,
                     binaries=args.pg_bin,
                     qualify=args.qualify,
+                )
+            )
+        elif args.command == "regression":
+            from .harness.comparison.regression import run
+
+            return int(
+                not run(
+                    args.experiment,
+                    args.dataset,
+                    args.tools,
+                    args.output,
+                    binaries=args.pg_bin,
                 )
             )
         elif args.command == "gzip":

@@ -27,7 +27,14 @@ Sample = tuple[fixtures.Dump, ...]
 
 
 class Suite:
-    def __init__(self, directory: Path, source: Path, limits: dict[str, int]) -> None:
+    def __init__(
+        self,
+        directory: Path,
+        source: Path,
+        limits: dict[str, int],
+        *,
+        releases_only: bool = False,
+    ) -> None:
         self.samples = corpus.synthetic()
         self.provenance: dict[str, Any] = {}
         for name, path in (
@@ -35,7 +42,7 @@ class Suite:
             ("real", source),
         ):
             self.samples[name], self.provenance[name] = corpus.extracts(
-                path, upstream=name == "upstream"
+                path, upstream=name == "upstream", releases_only=releases_only
             )
         self.inventory = {}
         for name, sample in self.samples.items():
