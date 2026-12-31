@@ -27,6 +27,7 @@ import yaml
 
 from ..harness import dataset as harness_dataset
 from ..harness import plan as harness_plan
+from ..harness.comparison import regression, regression_results, sources
 from ..harness.gzip import screen as gzip_screen
 from . import policies, store, transfer
 from .store import Dataset
@@ -36,8 +37,9 @@ ROOT = HERE.parents[1]
 REGION = "us-east-2"
 TAG = "discogskit:campaign"
 PURPOSE_TAG = "discogskit:purpose"
-# The one experiment that isn't a study plan; bootstrap.sh tells it apart by this name too.
+# Specialized runners; bootstrap.sh tells them apart by these names too.
 GZIP_EXPERIMENT = "gzip-decode"
+REGRESSION_EXPERIMENT = "release-regression"
 FOUNDATION_STACK = "dkbench-foundation"
 UBUNTU_OWNER = "099720109477"  # Canonical
 
@@ -249,8 +251,10 @@ def _results(campaign_id: str) -> str:
 
 
 def load_config(name: str) -> dict[str, Any]:
-    if name not in ("gzip", "pilot", "full"):
-        raise CampaignError(f"unknown campaign {name!r}; expected gzip, pilot or full")
+    if name not in ("c1", "gzip", "pilot", "full"):
+        raise CampaignError(
+            f"unknown campaign {name!r}; expected c1, gzip, pilot or full"
+        )
     return yaml.safe_load((HERE / "campaigns" / f"{name}.yaml").read_text())
 
 
@@ -301,13 +305,38 @@ def harness_bounds(
 ) -> dict[str, Any]:
     """The runs and time cap the harness sets; it rejects a dataset that lacks what an experiment measures."""
     runs = seconds = 0
+    details: dict[str, Any] = {}
     warnings = set()
     cpus = INSTANCES[assignment.instance_type][1]
     for experiment in assignment.experiments:
         spec = harness_plan.load(
             ROOT / "benchmarks" / "experiments" / f"{experiment}.yaml"
         )
-        if experiment == GZIP_EXPERIMENT:
+        if experiment == REGRESSION_EXPERIMENT:
+            manifest = datasets[assignment.dataset].manifest
+            limits = regression.bounds(spec, manifest)
+            if spec["records"] != 1_000_000 or manifest["dump_date"] != "20261201":
+                raise CampaignError(
+                    "C1 requires the December 2026 million-release subset"
+                )
+            tools = harness_plan.load(
+                ROOT / "benchmarks/experiments/regression-tools.yaml"
+            )
+            sources.validate(tools)
+            pins = json.loads((HERE / "c1-sources.json").read_bytes())
+            if tools["tools"] != pins["tools"] or set(pins["tools"]) != {
+                *regression.TOOLS,
+                "xml2db-python",
+            }:
+                raise CampaignError(
+                    "C1 tools do not match the pinned builds and fixture source"
+                )
+            sources.check_sources(pins["tools"], pins["sources"])
+            details["sources"] = pins["sources"]
+            details["qualification_runs"] = 5 * len(regression.TOOLS)
+            runs += details["qualification_runs"] + len(regression_results.schedule())
+            seconds += limits["max_seconds"]
+        elif experiment == GZIP_EXPERIMENT:
             files = [
                 f
                 for name in assignment.datasets
@@ -344,7 +373,12 @@ def harness_bounds(
         raise CampaignError(
             f"{assignment.id}: the harness may run {seconds} s, too long for a {assignment.max_runtime_minutes}-minute limit"
         )
-    return {"harness_max_seconds": seconds, "runs": runs, "warnings": sorted(warnings)}
+    return {
+        "harness_max_seconds": seconds,
+        "runs": runs,
+        "warnings": sorted(warnings),
+        **details,
+    }
 
 
 def _check_gzip_dataset(kind: str, manifest: dict[str, Any], dump_date: str) -> None:
@@ -377,6 +411,9 @@ def build_plan(
     if not re.fullmatch(r"\d{12}", account_id):
         raise CampaignError("the account id must be 12 digits")
     config = load_config(name)
+    if name == "c1":
+        # --no-server must not create another identity for the same single-host run.
+        server = False
     every = assignments(config, server=server)
     if phase is not None and phase not in config["phases"]:
         raise CampaignError(f"{name} has no phase {phase!r}")
@@ -413,6 +450,8 @@ def build_plan(
         "region": REGION,
         "server": server,
     }
+    if name == "c1":
+        identity["sources"] = bounds[every[0].id]["sources"]
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode())
     return Plan(
         account_id=account_id,
@@ -882,6 +921,8 @@ def launch(
             raise CampaignError(
                 f"the plan allows {value} {name}, over {approved[name]}"
             )
+    if plan.identity["campaign"] == "c1" and retry:
+        raise CampaignError("C1 allows one attempt; retry is outside its budget")
     if unknown := set(retry) - {a.id for a in plan.assignments}:
         raise CampaignError(f"can't retry unselected assignments: {sorted(unknown)}")
     pricing = price(pricing_report, plan)
@@ -889,6 +930,11 @@ def launch(
     if pricing["not_covered"]:
         raise CampaignError(
             "Price the plan's EC2, EBS and public IPv4 usage ceilings before launch"
+        )
+
+    if plan.identity["campaign"] == "c1" and not 0 < pricing["high_total_usd"] <= 1.31:
+        raise CampaignError(
+            "C1 requires a positive estimate within the $1.31 high budget"
         )
 
     aws.check_account()
@@ -1149,7 +1195,7 @@ app = typer.Typer(
     help="Run the performance study on disposable AWS machines.",
 )
 
-Name = Annotated[str, typer.Argument(help="gzip, pilot or full.")]
+Name = Annotated[str, typer.Argument(help="c1, gzip, pilot or full.")]
 AccountId = Annotated[str, typer.Option(help="The sandbox account id.")]
 CampaignId = Annotated[str, typer.Option(help="The id that plan and run print.")]
 Datasets = Annotated[
