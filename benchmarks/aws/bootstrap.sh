@@ -112,7 +112,7 @@ install_postgres() {
     if [[ ${EXPERIMENTS:-} == release-regression ]]; then
         # Only binaries. The harness owns a private socket-only cluster on the data volume.
         echo "create_main_cluster = false" >>/etc/postgresql-common/createcluster.conf
-        apt_install postgresql-18 bubblewrap git
+        apt_install postgresql-18 apparmor bubblewrap git
         return
     fi
     apt_install postgresql-18
@@ -225,6 +225,26 @@ for item in read_manifest(Path(sys.argv[1]), verify=False)["files"]:
     done
 }
 
+# Ubuntu 24.04 restricts unprivileged user namespaces. Try the distribution policy first.
+# If needed, allow only the packaged sandbox executable, never turn off the host restriction.
+check_sandbox() {
+    local -a probe=(runuser -u bench -- /usr/bin/bwrap --unshare-all --die-with-parent --as-pid-1
+        --ro-bind / / -- /usr/bin/true)
+    if "${probe[@]}"; then
+        return
+    fi
+    [[ $(sysctl -n kernel.apparmor_restrict_unprivileged_userns) == 1 ]] || return 1
+    # Add, not replace: a conflicting policy must stop the experiment.
+    apparmor_parser --add <<'PROFILE'
+abi <abi/4.0>,
+include <tunables/global>
+/usr/bin/bwrap flags=(unconfined) {
+    userns,
+}
+PROFILE
+    "${probe[@]}"
+}
+
 # Only the reviewed commits from the verified app archive. No branch resolution, .NET build or database login.
 prepare_regression() {
     systemd-run --unit="$UNIT-prepare" --wait --pipe --collect --quiet --working-directory="$APP" \
@@ -270,10 +290,15 @@ worker() {
     )
     chmod +x "$APP/benchmarks/aws/upload.sh"
 
-    stage=dataset
-    report running
     mkdir -p "$DATA/results" "$DATA/tmp"
     useradd --system --user-group --create-home --home-dir "$DATA/home" --shell /usr/sbin/nologin bench
+    if $regression; then
+        stage=sandbox
+        report running
+        check_sandbox
+    fi
+    stage=dataset
+    report running
     fetch_dataset "$DATASET_PREFIX" "$DATA/dataset"
     if $gzip_screen; then
         fetch_dataset "${ADDITIONAL_DATASET_PREFIX:?missing full dataset}" "$DATA/full"
@@ -284,7 +309,14 @@ worker() {
         stage=prepare
         report running
         # Keep dependency diagnostics out of the uploaded bootstrap log.
-        prepare_regression >"$VOLUME/prepare.log" 2>&1
+        if ! prepare_regression >"$VOLUME/prepare.log" 2>&1; then
+            # Preparation writes a bounded, scrubbed diagnostic separate from its private build log.
+            local failure="$DATA/tmp/tools/failure.json"
+            if [[ -f $failure && ! -L $failure ]]; then
+                aws s3 cp --only-show-errors "$failure" "$RESULTS_URI/prepare-failure.json"
+            fi
+            return 1
+        fi
     else
         echo "bench ALL=(root) NOPASSWD: /usr/bin/tee /proc/sys/vm/drop_caches" >/etc/sudoers.d/discogskit-bench
         chmod 440 /etc/sudoers.d/discogskit-bench

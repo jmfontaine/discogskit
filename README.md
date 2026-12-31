@@ -1127,6 +1127,11 @@ and does not allow `--retry`. This checks the estimate, not the bill.
 Collect `release-regression/summary.md` and `summary.json` with the plan, qualification, PostgreSQL
 inventory and run results. A partial upload without a completed summary and a successful worker
 status is not a comparison. The host uploads after qualification and each block, not during a load.
+If the worker stops early, check the stage in `status.json`, `prepare-failure.json` for a failed
+installation, or the reasons in `summary.json` for an aborted experiment. The `sandbox` stage tests
+Bubblewrap as the worker before downloading the subset. On Ubuntu 24.04 it can add a
+[per-executable user namespace rule](https://documentation.ubuntu.com/release-notes/24.04#unprivileged-user-namespace-restrictions)
+for `/usr/bin/bwrap` without disabling AppArmor system-wide.
 
 For the gzip screen, plan both datasets together:
 
