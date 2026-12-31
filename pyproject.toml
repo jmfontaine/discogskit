@@ -86,7 +86,7 @@ run.source = [ "discogskit" ]
 run.patch = [ "subprocess" ]
 
 [tool.deadcode]
-exclude = [ "benchmarks/alternatives" ]  # competitor checkouts from `just bench-setup`
+exclude = [ "benchmarks/alternatives", "benchmarks/output" ]  # competitor checkouts and prepared installations
 ignore_bodies_if_inherits_from = [ "Enum" ]  # CLI choice enums: Typer reads their members
 ignore_names = [
   "CharacterDataHandler",       # expat parser callback

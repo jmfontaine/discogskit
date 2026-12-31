@@ -910,6 +910,30 @@ hostile code. `smoke.json` reports verification failures, exporter startup and d
 checks for the shared import scripts and SQL files without executing them.
 Neither command connects to PostgreSQL or needs a Discogs dump.
 
+#### Checking PostgreSQL comparison workflows
+
+After `prepare`, preview the matrix and run it in a new directory:
+
+```shell
+just study compare benchmarks/experiments/comparison-postgresql.yaml --tools benchmarks/output/tools --plan-only
+just study compare benchmarks/experiments/comparison-postgresql.yaml --tools benchmarks/output/tools --output benchmarks/output/comparison
+```
+
+Use the same sandbox as `smoke`. Put PostgreSQL 18 binaries on `PATH` or pass `--pg-bin DIR`.
+The harness starts its own server without a TCP listener. Each case gets a fresh database, restricted
+login and working directory. It never uses an existing database or needs a Discogs dump.
+
+The standard profile keeps native defaults, primary keys and indexes. Both xml2db exporters write plain
+CSV for their shared importer. The harness runs the upstream SQL unchanged with `psql -X` and
+`ON_ERROR_STOP=1` so a failed statement stops the case. The foreign-key profile adds each tool's own
+constraints on the complete fixture only. Unlogged tables are a separate discogskit profile.
+
+Read `summary.md` and `results.json` in the output directory. Keep the raw logs private.
+These small synthetic loads check execution, not speed or full data fidelity. Elapsed time includes
+the native workflow from process launch through indexing, not staging, database setup or verification.
+Workspace sizes include staged inputs. Server memory is the sampled sum of resident process sizes
+(shared pages may count more than once); a missing sample is not zero. Do not add client and server peaks.
+
 #### Screening gzip decoders
 
 Run the [decoder screen](benchmarks/experiments/gzip-decode.yaml) in a separate environment, with GNU gzip

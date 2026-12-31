@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
+import psutil
+
 from ...ci import BenchmarkError
 from .. import metrics, validation
 from . import prepare
@@ -93,6 +95,7 @@ class Cluster:
         self._sockets = sockets
         self._server: subprocess.Popen[bytes]
         self._monitor_error: BenchmarkError | None = None
+        self._sample: dict[str, Any] | None = None
         self._secrets = [password]
         self.cleanup_errors: list[Exception] = []
         self.inventory: dict[str, Any] = {}
@@ -158,6 +161,37 @@ class Cluster:
                 if primary is None:
                     raise
                 primary.add_note(f"{resource} cleanup failed: {error}")
+
+    @contextmanager
+    def measure(self, observations: dict[str, Any]) -> Generator[None, None, None]:
+        """Sample server RSS only during the native workflow, excluding inspection."""
+        observations["postgres_peak_rss_bytes"] = None
+        self._sample = observations
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            observations["wall_seconds"] = time.monotonic() - started
+            self._sample = None
+
+    def _sample_memory(self) -> None:
+        sample = self._sample
+        if sample is None:
+            return
+        try:
+            root = psutil.Process(self._server.pid)
+            rss = root.memory_info().rss
+            for child in root.children(recursive=True):
+                try:
+                    rss += child.memory_info().rss
+                except psutil.NoSuchProcess:
+                    continue
+        except psutil.Error:
+            return
+        if sample is self._sample:
+            sample["postgres_peak_rss_bytes"] = max(
+                sample["postgres_peak_rss_bytes"] or 0, rss
+            )
 
     def _drop(self, statement: str) -> None:
         if self._monitor_error is None and self._server.poll() is None:
@@ -373,6 +407,7 @@ def cluster(
             def watch() -> None:
                 while not stop.wait(0.2):
                     _check_storage(root, limit)
+                    instance._sample_memory()
 
             # Join the worker and its callback before checking for failures outside a case.
             with (

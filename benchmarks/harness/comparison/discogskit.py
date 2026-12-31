@@ -7,13 +7,11 @@ import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import TemporaryDirectory
 
 from rich.text import Text
 
-from ...ci import BenchmarkError
-from . import fixtures, isolation, postgres
-from .adapters import AdapterError, Plan, Stage, Unsupported, VerificationError
+from . import fixtures, postgres
+from .adapters import AdapterError, Plan, Stage, Unsupported, VerificationError, probe
 
 
 def _options(help_text: str) -> frozenset[str]:
@@ -34,42 +32,10 @@ def _options(help_text: str) -> frozenset[str]:
 def inspect(installation: Path, limits: dict[str, int]) -> Discogskit:
     executable = installation / "venv/bin/discogskit"
     readonly = (installation, Path(sys.base_prefix))
-    with TemporaryDirectory() as directory:
-        root = Path(directory)
-        work = root / "work"
-        work.mkdir()
-        log = root / "help.log"
-        workspace = isolation.Workspace(
-            work,
-            max_workspace_mib=limits["max_workspace_mib"],
-            timeout=limits["timeout_seconds"],
-        )
-        # A nonzero exit from bwrap or sandbox-exec is not evidence about the tool.
-        # Mark entry from *inside* the sandbox, before exec, for this untimed probe only.
-        result = workspace.run(
-            [
-                "/bin/bash",
-                "-c",
-                ': > entered && exec "$@"',
-                "probe",
-                str(executable),
-                "load",
-                "--help",
-            ],
-            log=log,
-            readonly=list(readonly),
-        )
-        if not (work / "entered").is_file() or result["status"] == "leaked-process":
-            raise BenchmarkError(
-                f"{installation.name}: isolation failed during load --help"
-            )
-        if result["status"] != "ok" or result["diagnostics"]["output_truncated"]:
-            raise AdapterError(
-                f"{installation.name}: failed to read complete load --help ({result['status']})"
-            )
-        return Discogskit(
-            executable, _options(log.read_text()), readonly, installation.name
-        )
+    help_text = probe(
+        installation.name, (str(executable), "load", "--help"), limits, readonly
+    )
+    return Discogskit(executable, _options(help_text), readonly, installation.name)
 
 
 @dataclass(frozen=True)
