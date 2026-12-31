@@ -207,6 +207,7 @@ jobs:
       DISCOGSKIT_REQUIRE_BWRAP: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13' && '1' || '0' }}
       DISCOGSKIT_REQUIRE_DOCKER: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}
       DISCOGSKIT_REQUIRE_GNU_TIME: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}
+      DISCOGSKIT_REQUIRE_PG18: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13' && '1' || '0' }}
       UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -222,11 +223,17 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
-      - name: Install Bubblewrap for mandatory Linux isolation tests
+      - name: Install Bubblewrap and native PostgreSQL for mandatory Linux isolation tests
         if: env.DISCOGSKIT_REQUIRE_BWRAP == '1'
         run: |
           sudo apt-get update
-          sudo apt-get install -y bubblewrap
+          sudo apt-get install -y bubblewrap postgresql-common
+          if [[ ! -x /usr/lib/postgresql/18/bin/postgres ]]; then
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+            echo 'create_main_cluster = false' | sudo tee -a /etc/postgresql-common/createcluster.conf
+            sudo apt-get install -y postgresql-18
+          fi
+          echo /usr/lib/postgresql/18/bin >> "$GITHUB_PATH"
 
       - name: Run tests
         run: uv run pytest --cov -rs

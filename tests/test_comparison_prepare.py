@@ -16,7 +16,7 @@ import psutil
 import pytest
 
 from benchmarks.harness import results
-from benchmarks.harness.comparison import dotnet, prepare, smoke, sources
+from benchmarks.harness.comparison import adapters, dotnet, prepare, smoke, sources
 
 
 def test_select_numeric_stables_and_peel_annotated_tags() -> None:
@@ -200,6 +200,8 @@ def test_smoke_rejects_a_changed_installation(tmp_path: Path, changed: str) -> N
     failure = results.read(summary)
     assert failure["status"] == "failed"
     assert reason in failure["reason"]
+    with pytest.raises((FileNotFoundError, ValueError), match=re.escape(reason)):
+        adapters.discover(tmp_path, ["discogskit-main"])
 
 
 @pytest.mark.parametrize("signum", [signal.SIGHUP, signal.SIGTERM])
