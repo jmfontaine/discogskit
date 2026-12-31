@@ -33,6 +33,10 @@ _LIMITS = {
 }
 
 
+class _RegressionError(BenchmarkError):
+    """A diagnostic generated here, not a server or subprocess log."""
+
+
 def bounds(spec: dict[str, Any], manifest: dict[str, Any]) -> dict[str, int]:
     """Check the exact input and storage budget before installing or executing anything."""
     fields = ("dataset_sha256", "execution", "records")
@@ -111,7 +115,7 @@ def _qualify(
         evidence["cases"].append(public)
         if fatal:
             results.save(output / "qualification.json", evidence)
-            raise BenchmarkError(f"Unsafe qualification run: {tool} {case['status']}")
+            raise _RegressionError(f"Unsafe qualification run: {tool} {case['status']}")
     for tool in TOOLS:
         group = [case for case in cases if case["tool"] == tool]
         evidence["eligibility"][tool] = qualification._eligibility(group)
@@ -122,7 +126,7 @@ def _qualify(
             tool == "discogskit-previous" and verdict == "reference only"
         ):
             continue
-        raise BenchmarkError(f"{tool}: {verdict}; no timings admitted")
+        raise _RegressionError(f"{tool}: {verdict}; no timings admitted")
 
 
 def _remaining(deadline: float) -> int:
@@ -213,7 +217,7 @@ def _execute(
     expected = release_validation.reference(archive, item, deadline=deadline)
     discovery = adapters.discover(directory, list(TOOLS), deadline=deadline)
     if discovery.failures:
-        raise BenchmarkError(
+        raise _RegressionError(
             f"Cannot run prepared subjects: {sorted(discovery.failures)}"
         )
     subjects = runner._subjects(directory, [*TOOLS, "xml2db-python"])
@@ -268,7 +272,7 @@ def _execute(
     # A changed installation invalidates all measurements, including earlier blocks.
     prepare.verify(directory)
     if results.read(directory / "tools.json") != subjects["manifest"]:
-        raise BenchmarkError("Prepared installation changed during the regression")
+        raise _RegressionError("Prepared installation changed during the regression")
 
 
 def run(
@@ -301,25 +305,27 @@ def run(
                     spec, manifest, source, directory, output, binaries, rows, deadline
                 )
         except BaseException as exc:
-            status = (
-                runner._failure(exc)[0] if isinstance(exc, Exception) else "interrupted"
-            )
-            reason = f"{status} ({type(exc).__name__})"
-            # Only publish harness diagnostics, never arbitrary commands, raw tool output or SQL.
-            if isinstance(exc, (BenchmarkError, ValueError)) and not isinstance(
-                exc, adapters.InfrastructureError
-            ):
-                reason += ": " + runner._public(exc, (output, directory, source))
-            _report(output, rows, abort=reason)
+            _report(output, rows, abort=exc)
             raise
         return _report(output, rows, abort=None)
 
 
-def _report(output: Path, rows: list[dict[str, Any]], *, abort: str | None) -> bool:
+def _report(
+    output: Path, rows: list[dict[str, Any]], *, abort: BaseException | None
+) -> bool:
     summary = regression_results.summarize(rows)
-    if abort:
+    if abort is not None:
+        status = (
+            runner._failure(abort)[0] if isinstance(abort, Exception) else "interrupted"
+        )
+        reason = f"Experiment aborted: {status} ({type(abort).__name__})"
+        # PostgreSQL failures can carry server logs both directly and in cleanup notes.
+        # Redact only the primary message of known harness errors. Never publish the notes.
+        if isinstance(abort, (_RegressionError, adapters.CaseError, ValueError)):
+            message = prepare.diagnostic(RuntimeError(str(abort)), output)
+            reason += ": " + " ".join(message.splitlines())
         summary.update(status="inconclusive", comparison=None)
-        summary["reasons"].insert(0, f"Experiment aborted: {abort}")
+        summary["reasons"].insert(0, reason)
     if (output / "plan.json").is_file():
         subjects = results.read(output / "plan.json")["subjects"]["tools"]
         summary["subjects"] = {tool: subjects[tool] for tool in TOOLS}

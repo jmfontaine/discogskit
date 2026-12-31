@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from benchmarks.harness.comparison import regression_results
+from benchmarks.ci import BenchmarkError
+from benchmarks.harness.comparison import adapters, regression, regression_results
 
 _STABLE = "discogskit-stable"
 _MAIN = "discogskit-main"
@@ -205,6 +207,28 @@ def test_peaks_from_mixed_methods_are_not_pooled() -> None:
     assert summary["tools"][_STABLE]["peak_method"] == "mixed"
     assert summary["tools"][_STABLE]["peak_bytes"] is None
     assert summary["tools"][_MAIN]["peak_bytes"]["median"] == 1 << 22
+
+
+@pytest.mark.parametrize("primary", [True, False])
+def test_server_log_never_reaches_either_abort_report(
+    tmp_path: Path, primary: bool
+) -> None:
+    log = "Private PostgreSQL server failed: STATEMENT: SELECT 'private contents'"
+    error: BenchmarkError
+    if primary:
+        error = BenchmarkError(log)
+    else:
+        error = adapters.CaseError(
+            "load failed", measurements={}, stage="load", status="execution-error"
+        )
+        error.add_note(f"PostgreSQL cleanup failed: {log}")
+
+    assert not regression._report(tmp_path, _rows(), abort=error)
+    for path in (tmp_path / "summary.json", tmp_path / "summary.md"):
+        text = path.read_text()
+        assert "private contents" not in text
+        assert ("infrastructure-error" if primary else "load failed") in text
+    assert json.loads((tmp_path / "summary.json").read_text())["comparison"] is None
 
 
 def test_nothing_from_the_rows_leaks_into_the_reports() -> None:
