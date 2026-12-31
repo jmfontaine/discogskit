@@ -34,7 +34,9 @@ class Writer(Protocol):
 
     def check(self, entity: EntityDef) -> None:
         """Raise ``OutputExistsError`` if ``entity``'s output already exists and overwrite is off. File writers also
-        raise ``OSError`` if their output directory can't take ``entity``'s files.
+        raise ``OSError`` if their output directory can't take ``entity``'s files, and the SQLite writer raises
+        ``sqlite3.IntegrityError`` if, with overwrite and ``fk``, a table outside ``entity`` references one of its
+        tables.
 
         Leaves nothing behind, so a caller can check every entity before writing any. ``setup()`` checks again.
         """

@@ -81,7 +81,8 @@ the table schemas, the DDL `load` runs and example queries, and `discogskit skil
 Each run takes at most one dump per entity. A directory holding two months of one entity, a directory plus one of its
 files, or the same file given twice stops the run before any work, e.g. with `two inputs for artists: <a> and <b>`.
 Before the first entity starts, the run also checks every entity's output: without `--overwrite`, existing output for
-any of them stops the run before anything is written.
+any of them stops the run before anything is written. In SQLite, so does a table of your own that references one of
+theirs, with `--fk --overwrite` (see [discogskit load](#discogskit-load)).
 
 The progress bar shows only on a terminal. When output goes to a pipe, a file or CI, a run prints one line per chunk as
 it's written instead, as with `--no-progress`. With `--strict`, once an entity's records are parsed, the run prints a
@@ -449,17 +450,21 @@ commits separately, so a failed load can leave part of a chunk in some tables: t
 not the others. When one group fails, the load waits for the other groups to finish before it reports the error.
 After any failure, re-run the whole load with `--overwrite`.
 
-In SQLite, `--overwrite` likewise drops and recreates the tables in one transaction: if a drop fails (e.g. with `--fk`,
-a table of your own references `artists` and has rows), the load stops and every table stays as it was. Without it, an
-existing table stops the load, including one another connection creates just before the load creates its own. During the
-load, the file is in WAL journal mode with `synchronous=OFF`, for speed, so an OS crash or power loss mid-load can
-corrupt it. When the load finishes, discogskit sets `synchronous=FULL`, checkpoints the WAL into the database file,
-and switches the file back to the journal mode it had before (rollback-journal `delete` for a new file); a failed
-load tries the same before it exits. The finished database is then durable. A new file, or one that wasn't in WAL
-mode before, then opens without `-wal`/`-shm` files, even from a read-only directory; a file that was already in WAL
-mode stays in WAL mode, with WAL's usual side files. List columns (e.g. `namevariations`, `genres`) are stored as
-compact JSON text with non-ASCII characters as-is, e.g. `["Björk","ビョーク"]`, so `LIKE` matches them;
-`json_each()` reads them as arrays.
+In SQLite, `--overwrite` likewise drops and recreates the tables in one transaction: if that fails, every table stays as
+it was. With `--fk`, if a table of your own has a foreign key to one of the tables to replace, the load stops before
+dropping anything and names both tables, even if yours is empty: replacing the table could leave your rows referencing
+records that are no longer in the dump. Remove the reference, or load without `--fk`: your table then doesn't stop the
+load, and its rows stay as they are, even those whose record is no longer in the dump. Foreign keys between the tables
+to replace don't stop the load: discogskit turns enforcement off on its own connection while it replaces them and, with
+`--fk`, back on before it writes any row. Without `--overwrite`, an existing table stops the load, including one another
+connection creates just before the load creates its own. During the load, the file is in WAL journal mode with
+`synchronous=OFF`, for speed, so an OS crash or power loss mid-load can corrupt it. When the load finishes, discogskit
+sets `synchronous=FULL`, checkpoints the WAL into the database file, and switches the file back to the journal mode it
+had before (rollback-journal `delete` for a new file); a failed load tries the same before it exits. The finished
+database is then durable. A new file, or one that wasn't in WAL mode before, then opens without `-wal`/`-shm` files,
+even from a read-only directory; a file that was already in WAL mode stays in WAL mode, with WAL's usual side files.
+List columns (e.g. `namevariations`, `genres`) are stored as compact JSON text with non-ASCII characters as-is, e.g.
+`["Björk","ビョーク"]`, so `LIKE` matches them; `json_each()` reads them as arrays.
 
 At the end of a SQLite load, SQLite builds the indexes by sorting in temporary files rather than in memory, so Ctrl+C
 stops a build at once instead of after it. These files need free disk space in SQLite's temporary directory: up to
