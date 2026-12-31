@@ -58,6 +58,18 @@ def test_optional_profile_cannot_silently_become_a_standard_load() -> None:
         adapter.plan("artists", "--pg-tune", "dsn")
 
 
+def test_wrapped_help_does_not_advertise_removed_options() -> None:
+    adapter = _adapter(
+        "│ --fk        --no-fk       Replaces the previous │\n"
+        "│                           --pg-fk option.       │\n"
+        "│ --profile                 No longer accepts     │\n"
+        "│                           --pg-unlogged here.   │"
+    )
+    assert "--fk" in adapter.plan("complete", "foreign-keys", "dsn").stages[0].command
+    with pytest.raises(adapters.Unsupported):
+        adapter.plan("artists", "unlogged", "dsn")
+
+
 def test_standard_and_unlogged_keep_all_other_native_defaults() -> None:
     adapter = _adapter("│ --pg-unlogged   --no-pg-unlogged │\n│ --fk   --no-fk │")
     for profile, flags in (("standard", ()), ("unlogged", ("--pg-unlogged",))):

@@ -17,9 +17,10 @@ from .adapters import AdapterError, Plan, Stage, Unsupported, VerificationError
 
 
 def _options(help_text: str) -> frozenset[str]:
-    # Match the first option in a Typer row, never an example in the description or a --no-* spelling.
+    # Only the first column declares an option. Wrapped descriptions can start
+    # with another flag, but are indented beyond the border and required marker.
     text = Text.from_ansi(help_text).plain
-    options = frozenset(re.findall(r"(?m)^[ \t│*]*(--[\w-]+)(?=\s|/|$)", text))
+    options = frozenset(re.findall(r"(?m)^[ \t│*]{0,8}(--[\w-]+)(?=\s|/|$)", text))
     if (
         not re.search(r"Usage:\s+discogskit load\s", text)
         or not {"--dsn", "--help"} <= options
