@@ -1,0 +1,10 @@
+# Resolve each moving reference once, before installing any subjects.
+tools:
+  - discogskit-stable
+  - discogskit-previous
+  - discogskit-main
+  - xml2db-python
+  - xml2db-dotnet
+execution:
+  timeout_seconds: 60
+  max_workspace_mib: 64
