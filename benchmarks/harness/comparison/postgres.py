@@ -54,29 +54,68 @@ class Database:
         query = urlencode({"host": str(self.socket.parent), "port": _PORT})
         return f"postgresql://{self.user}@/{_NAME}?{query}"
 
+    def _execute(self, home: Path, statement: str, *, export: bool = False) -> str:
+        command = [
+            str(self.psql),
+            "-XAtw",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-d",
+            self.dsn,
+            "-c",
+            statement,
+        ]
+        if export:
+            # Inspection rows are not logs. Bound the output file and consume it privately.
+            command = [
+                "/bin/bash",
+                "-c",
+                'ulimit -f 65536 && exec "$@"',
+                "inspect",
+                *command,
+                "-o",
+                "rows.jsonl",
+            ]
+        return prepare.execute(
+            command,
+            cwd=home,
+            env={
+                "HOME": str(home),
+                "LC_ALL": "C",
+                "PATH": os.defpath,
+                "PGPASSWORD": self.password,
+            },
+            timeout=_TIMEOUT,
+        )
+
     def query(self, statement: str) -> str:
         """Run a harness query on a fresh loader connection, never inheriting libpq settings."""
         with tempfile.TemporaryDirectory(dir=self.socket.parent) as home:
-            return prepare.execute(
-                [
-                    str(self.psql),
-                    "-XAtw",
-                    "-v",
-                    "ON_ERROR_STOP=1",
-                    "-d",
-                    self.dsn,
-                    "-c",
-                    statement,
-                ],
-                cwd=Path(home),
-                env={
-                    "HOME": home,
-                    "LC_ALL": "C",
-                    "PATH": os.defpath,
-                    "PGPASSWORD": self.password,
-                },
-                timeout=_TIMEOUT,
-            )
+            return self._execute(Path(home), statement)
+
+    def rows(self) -> dict[str, list[dict[str, Any]]]:
+        """Read small qualification databases only, not performance workloads."""
+        names = self.query(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename"
+        ).splitlines()
+        if (
+            not names
+            or len(names) > 128
+            or not all(re.fullmatch("[a-z][a-z0-9_]*", name) for name in names)
+        ):
+            raise ValueError("Unexpected public table inventory")
+        tables: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
+        selects = [
+            f'''SELECT json_build_array('{name}', row_to_json(t)) FROM public."{name}" AS t'''
+            for name in names
+        ]
+        with tempfile.TemporaryDirectory(dir=self.socket.parent) as home:
+            self._execute(Path(home), " UNION ALL ".join(selects), export=True)
+            with Path(home, "rows.jsonl").open(encoding="utf-8") as stream:
+                for line in stream:
+                    table, row = json.loads(line)
+                    tables[table].append(row)
+        return tables
 
 
 class Cluster:

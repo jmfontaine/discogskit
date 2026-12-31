@@ -8,7 +8,7 @@ import subprocess
 import time
 from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -240,6 +240,7 @@ def run_case(
     server: postgres.Cluster,
     output: Path,
     *,
+    inputs: tuple[fixtures.Dump, ...] | None = None,
     max_workspace_mib: int,
     observations: dict[str, Any] | None = None,
     probe: Callable[[Plan, postgres.Database], None] | None = None,
@@ -261,6 +262,10 @@ def run_case(
         ExitStack() as stack,
     ):
         plan = adapter.plan(workload, profile, db.dsn)
+        if inputs is not None:
+            if [d.filename for d in inputs] != [d.filename for d in plan.inputs]:
+                raise AdapterError("Fixture files differ from the planned workload")
+            plan = replace(plan, inputs=inputs)
         config = None
         if plan.setup:
             config = output.resolve() / "config"
@@ -318,6 +323,8 @@ def run_case(
                     or path.read_bytes() != dump.payload
                 ):
                     raise VerificationError(f"Input changed: {dump.filename}")
+            if probe:
+                probe(plan, db)
             adapter.verify(plan, db)
             try:
                 observations["database_bytes"] = int(
@@ -325,7 +332,5 @@ def run_case(
                 )
             except (RuntimeError, ValueError) as exc:
                 raise VerificationError("Cannot measure loaded database") from exc
-            if probe:
-                probe(plan, db)
             observations["verified"] = True
     return measurements

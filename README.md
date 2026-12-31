@@ -934,6 +934,35 @@ the native workflow from process launch through indexing, not staging, database 
 Workspace sizes include staged inputs. Server memory is the sampled sum of resident process sizes
 (shared pages may count more than once); a missing sample is not zero. Do not add client and server peaks.
 
+#### Qualifying comparison results
+
+Run the same tools on synthetic records, the upstream parser fixtures and small samples from one
+month's four local `.xml.gz` dumps. Use the complete tool installation, which includes the upstream
+fixtures. `--plan-only` in place of `--output DIR` reads the samples but does not run the tools.
+
+```shell
+just study compare benchmarks/experiments/comparison-qualification.yaml \
+  --tools benchmarks/output/tools --qualify DUMPS --output benchmarks/output/qualification
+```
+
+`summary.md` separates execution status from data quality. A nonzero exit can mean a completed
+qualification found differences that rule out a headline comparison. Check `results.json` for an
+abort before interpreting `qualification.json`. Requalify when the platform, builds, settings,
+fixtures or validation rules change.
+
+- **Qualified:** the tested profile and workload met the core checks. Read `coverage.json` for
+  differences in features and representations. An untested field is not proof of equivalence.
+- **Reference only:** exclude from headline speedups. A workflow can be useful on checked input
+  even if it loses non-core information or mishandles malformed archives.
+- **Disqualified:** a required load failed, core information or database objects were wrong, or
+  the run did not produce trustworthy evidence. Unsupported profiles are listed separately.
+
+The checks compare values and relationships, not table counts across different schemas. They
+preserve duplicates and distinguish missing from empty text. Each run's `inspection.json` records
+the actual indexes and constraints when inspection was reached. The foreign-key profile uses
+synthetic records rather than arbitrary extracts that can omit referenced entities.
+Keep the `samples/` directory and raw logs private. The samples are not a validation of entire archives.
+
 #### Screening gzip decoders
 
 Run the [decoder screen](benchmarks/experiments/gzip-decode.yaml) in a separate environment, with GNU gzip

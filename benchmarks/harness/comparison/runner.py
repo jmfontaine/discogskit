@@ -12,6 +12,7 @@ import json
 import shutil
 import subprocess
 import time
+from functools import partial
 from itertools import product
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from typing import Any
 from ...ci import BenchmarkError
 from .. import environment, results
 from ..runner import _revision
-from . import adapters, fixtures, isolation, postgres, prepare
+from . import adapters, fixtures, isolation, postgres, prepare, qualification
 from . import experiment as experiments
 
 _PREVIEW_DSN = "postgresql://preview@/preview"
@@ -43,7 +44,12 @@ _MEASUREMENTS = (
 
 
 def compare(
-    experiment: Path, tools: Path, output: Path | None, *, binaries: Path | None
+    experiment: Path,
+    tools: Path,
+    output: Path | None,
+    *,
+    binaries: Path | None,
+    qualify: Path | None = None,
 ) -> bool:
     """Run every case of ``experiment`` into the new directory ``output``; print the plan if there is none.
 
@@ -52,8 +58,15 @@ def compare(
     started = time.monotonic()
     spec = experiments.load(experiment)
     directory = prepare.prepared_directory(tools)
-    inputs = _inputs(spec["workloads"], spec["execution"])
     cases = _matrix(spec)
+    suite = None
+    if qualify is not None:
+        prepare.verify(directory)
+        suite = qualification.Suite(directory, qualify, spec["execution"])
+        cases = suite.expand(cases)
+        inputs = suite.inventory
+    else:
+        inputs = _inputs(spec["workloads"], spec["execution"])
     if not cases:
         raise BenchmarkError("The experiment selects no case to run")
     if output is None:
@@ -64,6 +77,8 @@ def compare(
         raise ValueError("The output and tools directories must not overlap")
     output.mkdir(mode=0o700, parents=True)
     report: dict[str, Any] = {"abort": None, "cases": cases, "status": "running"}
+    if suite:
+        suite.save(output)
     results.save(output / "inputs.json", inputs)
     _save_report(output, report)
     private = (output, directory)
@@ -76,6 +91,7 @@ def compare(
             inputs,
             binaries,
             started + spec["execution"]["max_seconds"],
+            suite,
         )
     except _ERRORS as exc:
         # A cluster that fails to stop must not replace the reason the cases stopped.
@@ -100,6 +116,8 @@ def compare(
         )
         report["status"] = "aborted" if report["abort"] else "completed"
         _save_report(output, report)
+        if suite:
+            passed = qualification.report(output, report)
     if report["abort"]:
         print(f"Stopped early: {report['abort']['status']}: {report['abort']['error']}")
     return passed
@@ -169,7 +187,15 @@ def _subjects(directory: Path, tools: list[str]) -> dict[str, Any]:
         subjects[tool] = pins["sources"][source] | {
             "entry_sha256": manifest["entries"].get(entry)
         }
-    return {"manifest": manifest, "runtime": pins["runtime"], "tools": subjects}
+    inventory = {"manifest": manifest, "runtime": pins["runtime"], "tools": subjects}
+    if "dependencies" in pins:
+        inventory["dependencies"] = pins["dependencies"]
+    if "dotnet" in pins:
+        inventory["dotnet"] = {
+            key: pins["dotnet"][key]
+            for key in ("packages", "rid", "runtime_version", "sdk")
+        }
+    return inventory
 
 
 def _preview(
@@ -219,6 +245,7 @@ def _execute(
     inputs: dict[str, list[dict[str, Any]]],
     binaries: Path | None,
     deadline: float,
+    suite: qualification.Suite | None,
 ) -> None:
     limits = spec["execution"]
     cases = report["cases"]
@@ -236,7 +263,9 @@ def _execute(
         case |= {
             "adapter_revision": revision["source_sha256"],
             "inputs": {
-                file["filename"]: file["gz_sha256"] for file in inputs[case["workload"]]
+                file["filename"]: file["gz_sha256"]
+                for file in inputs[case.get("corpus", case["workload"])]
+                if case["workload"] in ("complete", file["entity"])
             },
             "subject": subjects["tools"].get(case["tool"]),
         }
@@ -281,7 +310,12 @@ def _execute(
                 output / "runs" / case["id"],
                 limits["max_workspace_mib"],
                 private,
+                suite,
             )
+            if suite:
+                case["assessment"] = qualification.assess(
+                    case, stages, output / "runs" / case["id"]
+                )
             _save_case(output, case, stages)
             label = f"{case['id']} {case['tool']} {case['profile']} {case['workload']}"
             print(f"{label}: {case['status']}")
@@ -324,6 +358,7 @@ def _run(
     path: Path,
     max_workspace_mib: int,
     private: tuple[Path, ...],
+    suite: qualification.Suite | None,
 ) -> tuple[dict[str, Any], bool]:
     """Record one outcome on ``case``. Return its stage measurements and whether the experiment must stop."""
     observed: dict[str, Any] = {}
@@ -335,8 +370,10 @@ def _run(
             adapter,
             server,
             path,
+            inputs=suite.inputs(case) if suite else None,
             max_workspace_mib=max_workspace_mib,
             observations=observed,
+            probe=partial(qualification.inspect, case, path) if suite else None,
             profile=case["profile"],
             timeout=case["timeout_seconds"],
             workload=case["workload"],
@@ -414,7 +451,10 @@ def _save_case(output: Path, case: dict[str, Any], stages: dict[str, Any]) -> No
             "failed" if case["status"] == "verification-error" else "not-reached"
         )
     results.save(path / "stages.json", stages)
-    results.save(path / "verification.json", {"status": verification})
+    verification_result = {"status": verification}
+    if "assessment" in case:
+        verification_result = {"basic": verification, "status": case["assessment"]}
+    results.save(path / "verification.json", verification_result)
     results.save(path / "result.json", case)
 
 
@@ -430,13 +470,21 @@ def _save_report(output: Path, report: dict[str, Any]) -> None:
         "Upstream SQL scripts run through `psql` with `ON_ERROR_STOP=1`.",
         "Keep raw logs and any input samples private. Publish only the reviewed reports.",
         "",
-        "| Run | Tool | Profile | Workload | Status | Stage | Seconds | Database bytes |",
-        "|---|---|---|---|---|---|---|---|",
+        "| Run | Tool | Profile | Workload | Corpus | Status | Assessment | Stage | Seconds | Database bytes |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for case in report["cases"]:
-        cells = [case[name] for name in ("id", "tool", "profile", "workload", "status")]
+        cells = [case[name] for name in ("id", "tool", "profile", "workload")]
         cells += [
-            case.get(name) for name in ("stage", "wall_seconds", "database_bytes")
+            case.get(name)
+            for name in (
+                "corpus",
+                "status",
+                "assessment",
+                "stage",
+                "wall_seconds",
+                "database_bytes",
+            )
         ]
         lines.append(
             "| " + " | ".join("-" if c is None else str(c) for c in cells) + " |"
