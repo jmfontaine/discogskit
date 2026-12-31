@@ -300,19 +300,26 @@ def run(
                 _execute(
                     spec, manifest, source, directory, output, binaries, rows, deadline
                 )
-        except BaseException:
-            _report(output, rows, aborted=True)
+        except BaseException as exc:
+            status = (
+                runner._failure(exc)[0] if isinstance(exc, Exception) else "interrupted"
+            )
+            reason = f"{status} ({type(exc).__name__})"
+            # Only publish harness diagnostics, never arbitrary commands, raw tool output or SQL.
+            if isinstance(exc, (BenchmarkError, ValueError)) and not isinstance(
+                exc, adapters.InfrastructureError
+            ):
+                reason += ": " + runner._public(exc, (output, directory, source))
+            _report(output, rows, abort=reason)
             raise
-        return _report(output, rows, aborted=False)
+        return _report(output, rows, abort=None)
 
 
-def _report(output: Path, rows: list[dict[str, Any]], *, aborted: bool) -> bool:
+def _report(output: Path, rows: list[dict[str, Any]], *, abort: str | None) -> bool:
     summary = regression_results.summarize(rows)
-    if aborted:
+    if abort:
         summary.update(status="inconclusive", comparison=None)
-        summary["reasons"].insert(
-            0, "Experiment aborted before successful verification and cleanup"
-        )
+        summary["reasons"].insert(0, f"Experiment aborted: {abort}")
     if (output / "plan.json").is_file():
         subjects = results.read(output / "plan.json")["subjects"]["tools"]
         summary["subjects"] = {tool: subjects[tool] for tool in TOOLS}

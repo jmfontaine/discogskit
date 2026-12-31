@@ -232,6 +232,8 @@ def inspect(plan: adapters.Plan, db: postgres.Database) -> dict[str, Any]:
     expected = Counter(_expected(plan))
     try:
         observed = json.loads(db.query(_QUERY))
+    except (TimeoutError, subprocess.TimeoutExpired):
+        raise
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
         raise adapters.VerificationError(
             "Cannot read native database objects"

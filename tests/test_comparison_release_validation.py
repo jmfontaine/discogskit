@@ -18,7 +18,7 @@ import pytest
 from typer.testing import CliRunner
 
 from benchmarks.ci import BenchmarkError
-from benchmarks.harness.comparison import postgres, release_validation
+from benchmarks.harness.comparison import adapters, postgres, release_validation, runner
 from discogskit.cli import app
 from tests.conftest import require_or_skip, write_dump
 
@@ -142,6 +142,35 @@ def test_expired_deadline_stops_the_scan(tmp_path: Path) -> None:
     path = write_dump(tmp_path / _NAME, "releases", '<release id="1"/>')
     with pytest.raises(BenchmarkError, match="deadline"):
         release_validation.reference(path, _item(path, 1), deadline=time.monotonic())
+
+
+@pytest.mark.parametrize("alarm", [False, True])
+def test_a_validation_timeout_is_not_evidence_of_bad_data(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, alarm: bool
+) -> None:
+    reference = _reference(tmp_path, '<release id="1"/>', 1)
+    db = postgres.Database(
+        password="offline",
+        psql=tmp_path / "psql",
+        socket=tmp_path / "socket",
+        user="offline",
+    )
+
+    def expire(self: postgres.Database, statement: str, *, timeout: int) -> str:
+        if alarm:
+            raise TimeoutError("Study deadline reached")
+        raise subprocess.TimeoutExpired(["psql", "private-statement"], timeout)
+
+    monkeypatch.setattr(postgres.Database, "query", expire)
+    with (
+        pytest.raises((adapters.CaseError, adapters.InfrastructureError)) as caught,
+        adapters._retain_measurements("verification", {}),
+    ):
+        release_validation.inspect(
+            db, reference, "discogskit-main", deadline=time.monotonic() + 10
+        )
+    assert runner._failure(caught.value) == ("timeout", alarm)
+    assert "private-statement" not in str(caught.value)
 
 
 @pytest.fixture(scope="module")

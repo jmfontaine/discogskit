@@ -137,8 +137,13 @@ def _retain_measurements(
         yield
     except (BenchmarkError, OSError, subprocess.SubprocessError) as exc:
         failure: type[_MeasuredError] = CaseError
-        if isinstance(exc, (isolation.CaseTimeout, subprocess.TimeoutExpired)):
+        if isinstance(
+            exc, (isolation.CaseTimeout, subprocess.TimeoutExpired, TimeoutError)
+        ):
             status = "timeout"
+            if isinstance(exc, TimeoutError):
+                # The experiment alarm is one-shot. Never continue after it fires.
+                failure = InfrastructureError
         elif isinstance(exc, isolation.WorkspaceLimit):
             status = "resource-limit"
         elif isinstance(exc, AdapterError):
@@ -148,8 +153,10 @@ def _retain_measurements(
         else:
             failure = InfrastructureError
             status = "infrastructure-error"
+        # A subprocess timeout carries its private command, possibly including SQL.
+        reason = f"{stage} timed out" if status == "timeout" else str(exc)
         raise failure(
-            str(exc), measurements=measurements, stage=stage, status=status
+            reason, measurements=measurements, stage=stage, status=status
         ) from exc
 
 
