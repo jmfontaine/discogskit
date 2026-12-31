@@ -3,8 +3,9 @@ name: QA
 on:
   push:
     branches: [main]
-  # Upper layers of a stack target the branch below them, not main.
+  # GitHub matches this filter against the stack's base for every layer.
   pull_request:
+    branches: [main]
   workflow_call:
     inputs:
       macos:
@@ -42,7 +43,7 @@ jobs:
       selected: ${{ steps.select.outputs.selected }}
     steps:
       - name: Check out the merge commit and its history
-        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        if: github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
@@ -53,13 +54,14 @@ jobs:
       - name: Select the checks
         id: select
         env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           selected=full
           script="$RUNNER_TEMP/check_version_only.py"
           if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
             reason="not a pull request"
-          elif [ "$GITHUB_BASE_REF" != main ]; then
+          elif [ "$BASE_REF" != main ]; then
             reason="only pull requests to main qualify for version-only checks"
           elif ! git show "$GITHUB_SHA^1:scripts/check_version_only.py" >"$script"; then
             reason="the base has no version-only check"
