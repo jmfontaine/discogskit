@@ -321,6 +321,18 @@ with psycopg.connect(dsn, autocommit=True, connect_timeout=2) as conn:
 """
 
 
+def _checkout_python_paths() -> tuple[Path, Path]:
+    # uv may point .venv/bin/python at a minor-version directory alias. Bubblewrap
+    # needs that spelling as well as the patch-version path reported by Python.
+    base = Path(sys.base_prefix)
+    python = Path(sys.executable)
+    if python.is_symlink():
+        alias = (python.parent / python.readlink()).parent.parent
+        if alias.resolve() == base.resolve():
+            base = alias
+    return Path(sys.prefix), base
+
+
 @needs_sandbox
 def test_database_stage_can_reach_only_the_loader_and_private_socket(
     tmp_path: Path, pg_bin: Path, monkeypatch: pytest.MonkeyPatch
@@ -345,7 +357,7 @@ def test_database_stage_can_reach_only_the_loader_and_private_socket(
         work.mkdir()
         case = isolation.Workspace(work, max_workspace_mib=8, timeout=15)
         python = str(Path(sys.executable).absolute())
-        paths = [Path(sys.prefix), Path(sys.base_prefix)]
+        paths = list(_checkout_python_paths())
         log = tmp_path / "export.log"
         first = case.run(
             [
@@ -687,11 +699,7 @@ def test_load_from_a_private_gzip_creates_real_foreign_keys(
     adapter = discogskit.Discogskit(
         executable=Path(sys.prefix) / "bin/discogskit",
         options=frozenset({"--fk"}),
-        readonly=(
-            Path(sys.prefix),
-            Path(sys.base_prefix),
-            Path(__file__).parents[1] / "src",
-        ),
+        readonly=(*_checkout_python_paths(), Path(__file__).parents[1] / "src"),
         tool="discogskit-main",
     )
     monkeypatch.setenv("PGSERVICE", "unconfigured")
