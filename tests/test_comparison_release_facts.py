@@ -17,6 +17,23 @@ def _statuses(xml: str, tables: Rows, tool: str) -> dict[str, str]:
     return {field: value["status"] for field, value in evidence.fields.items()}
 
 
+def test_unknown_fields_include_nested_tracks_and_credit_attributes() -> None:
+    xml = """<release id="1" custom="yes"><x_unknown/><tracklist><track><sub_tracks><track>
+        <title>One</title><new_field/><artists><artist flag="1"><id>2</id></artist></artists>
+        </track></sub_tracks></track></tracklist></release>"""
+    statuses = _statuses(xml, {}, "discogskit-main")
+    assert {
+        key
+        for key, status in statuses.items()
+        if key.startswith("releases.unknown.") and status == "unverified"
+    } == {
+        "releases.unknown.@custom",
+        "releases.unknown.x_unknown",
+        "releases.unknown.tracklist/track/new_field",
+        "releases.unknown.tracklist/track/artists/artist/@flag",
+    }
+
+
 _NESTED = """\
 <release id="41"><tracklist>
   <track><title>Side</title><sub_tracks><track><title>One</title>

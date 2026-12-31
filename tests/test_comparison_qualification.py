@@ -59,6 +59,25 @@ def test_corrupt_inputs_must_be_rejected_not_crash_or_succeed(tmp_path: Path) ->
     assert qualification.assess(case, stages, tmp_path) == "incorrect"
 
 
+def test_database_input_error_and_unhandled_exporter_exception_are_distinct(
+    tmp_path: Path,
+) -> None:
+    case = {"corpus": "overflow-number", "stage": "import", "status": "execution-error"}
+    detail = 'Traceback (most recent call last):\npsycopg2.errors.NumericValueOutOfRange: value "2147483648" is out of range for type integer'
+    (tmp_path / "import.log").write_text(detail)
+    assert (
+        qualification.assess(case, {"import": {"returncode": 1}}, tmp_path)
+        == "rejected"
+    )
+    case.update(stage="export", corpus="malformed-xml")
+    (tmp_path / "export.log").write_text(
+        "Traceback (most recent call last):\nValueError: malformed artists XML"
+    )
+    assert (
+        qualification.assess(case, {"export": {"returncode": 1}}, tmp_path) == "crash"
+    )
+
+
 def test_database_rejection_identifies_the_failed_column(tmp_path: Path) -> None:
     case = {"corpus": "real", "stage": "import", "status": "execution-error"}
     (tmp_path / "import.log").write_text(

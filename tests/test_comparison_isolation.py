@@ -1,5 +1,6 @@
 """Tests for benchmarks/harness/comparison/isolation.py: what a command run in its sandbox can reach and fill."""
 
+import gzip
 import json
 import shutil
 import socket
@@ -20,9 +21,11 @@ from benchmarks.harness import metrics, results
 from benchmarks.harness.comparison import (
     adapters,
     discogskit,
+    fixtures,
     isolation,
     postgres,
     prepare,
+    runner,
     xml2db,
 )
 from tests.conftest import require_or_skip
@@ -771,6 +774,73 @@ def test_load_from_a_private_gzip_creates_real_foreign_keys(
         with server.database() as db:
             assert db.query("SELECT to_regclass('public.artists') IS NULL") == "t"
     assert sorted(path.name for path in output.iterdir()) == ["load.log"]
+
+
+@needs_sandbox
+def test_qualification_checks_closed_inputs_before_dropping_the_database(
+    tmp_path: Path, pg_bin: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Only replace discovery of the installation. Exercise the checkout's actual CLI and PostgreSQL.
+    tool = "discogskit-main"
+    adapter = discogskit.Discogskit(
+        executable=Path(sys.prefix) / "bin/discogskit",
+        options=frozenset({"--fk"}),
+        readonly=(*_checkout_python_paths(), Path(__file__).parents[1] / "src"),
+        tool=tool,
+    )
+    tools = tmp_path / "tools"
+    upstream = tools / "installed/xml2db/source/tests/fixtures"
+    upstream.mkdir(parents=True)
+    (tools / prepare.MARKER).touch()
+    results.save(
+        tools / "pins.json",
+        {"runtime": {}, "sources": {tool: {"ref": "checkout"}}, "tools": [tool]},
+    )
+    results.save(tools / "tools.json", {"entries": {}})
+    monkeypatch.setattr(prepare, "verify", lambda _: ({}, {}))
+    monkeypatch.setattr(
+        adapters, "discover", lambda *a, **kw: adapters.Discovery({tool: adapter}, {})
+    )
+    for dump in fixtures.inputs("complete"):
+        (tmp_path / dump.filename).write_bytes(dump.payload)
+        (upstream / dump.filename.removesuffix(".gz")).write_bytes(
+            gzip.decompress(dump.payload)
+        )
+    spec = tmp_path / "closed.json"
+    results.save(
+        spec,
+        {
+            "tools": [tool],
+            "workloads": ["complete"],
+            "profiles": ["foreign-keys"],
+            "execution": {
+                "max_cluster_mib": 512,
+                "max_workspace_mib": 64,
+                "max_runs": 3,
+                "max_seconds": 180,
+                "timeout_seconds": 45,
+                "max_gz_mib": 1,
+                "max_xml_mib": 1,
+            },
+        },
+    )
+    output = tmp_path / "qualification"
+    assert runner.compare(spec, tools, output, binaries=pg_bin, qualify=tmp_path)
+    (group,) = results.read(output / "qualification.json")["groups"]
+    assert group["eligibility"] == "qualified"
+    coverage = results.read(output / "coverage.json")
+    by_sample = dict(zip(group["corpora"], group["cases"], strict=True))
+    assert set(by_sample) == {"ordinary", "unusual", "dangling"}
+    unusual = coverage[by_sample["unusual"]]
+    assert unusual["releases.unknown.@custom"]["status"] == "unverified"
+    assert unusual["releases.title"]["expected"] == 3
+    assert unusual["releases.title"]["status"] == "preserved"
+    assert (
+        coverage[by_sample["dangling"]]["releases.artists.id"]["status"] == "preserved"
+    )
+    assert results.read(output / "runs" / by_sample["ordinary"] / "inspection.json")[
+        "foreign_keys"
+    ]
 
 
 def test_load_verification_rejects_wrong_ids_and_wrong_profiles(

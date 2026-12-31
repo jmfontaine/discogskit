@@ -77,7 +77,7 @@ class Suite:
                 elif name not in _VALID:
                     if profile != "standard" or workload != dumps[0].entity:
                         continue
-                elif profile == "foreign-keys" and name != "ordinary":
+                elif profile == "foreign-keys" and name not in ("ordinary", "unusual"):
                     # Extracts are not referentially closed. Use the closed synthetic case.
                     continue
                 cases.append(base | {"corpus": name, "id": f"{len(cases) + 1:06d}"})
@@ -141,15 +141,15 @@ def inspect(
 # Only credit a diagnostic about the defect actually supplied. A bad database
 # connection or a failure to invoke a tool is not evidence it validates input.
 _REJECTIONS = {
-    "checksum-gzip": r"failed to decompress|crc check failed|bad gzip checksum",
+    "checksum-gzip": r"failed to decompress|bad gzip checksum",
     "dangling": r'violates foreign key constraint "release_artist_fk_artist"',
     "duplicate-id": r"duplicate releases id:\s*901|key \(id\)=\(901\) is duplicated",
     "invalid-number": r"invalid main release '12abc'|invalid input syntax for type integer: \"12abc\"",
-    "malformed-xml": r"malformed artists xml|opening and ending tag mismatch",
+    "malformed-xml": r"malformed artists xml",
     "missing-id": r"missing (or empty )?id",
     "overflow-number": r"invalid main release '2147483648'|2147483648. is out of range for type integer",
     "truncated-gzip": r"failed to decompress|unexpected end of file|invalid gzip: truncated",
-    "truncated-xml": r"unclosed <artist>|premature end of data",
+    "truncated-xml": r"unclosed <artist>",
 }
 
 
@@ -174,11 +174,18 @@ def assess(case: dict[str, Any], stages: dict[str, Any], path: Path) -> str:
                 column, table = violation.groups()
                 case["rejection"] = f"NOT NULL: {table}.{column}"
                 return "rejected"
+        diagnosed = negative and re.search(
+            _REJECTIONS[case["corpus"]], log, re.IGNORECASE
+        )
+        if stage == "import" and diagnosed and "psycopg2.errors." in log:
+            return "rejected"
+        # An unhandled exporter exception is a crash even when its stack
+        # trace happens to mention the defect. A controlled error is not.
         if re.search(
             r"(?i)traceback \(most recent call last\)|unhandled exception", log
         ):
             return "crash"
-        if negative and re.search(_REJECTIONS[case["corpus"]], log, re.IGNORECASE):
+        if diagnosed:
             return "rejected"
         return status
     if status == "verification-error":
@@ -242,6 +249,7 @@ def report(output: Path, run: dict[str, Any]) -> bool:
         rows.append(
             {
                 "eligibility": verdict,
+                "corpora": [case["corpus"] for case in group],
                 "profile": profile,
                 "tool": tool,
                 "workload": workload,
@@ -272,6 +280,7 @@ def report(output: Path, run: dict[str, Any]) -> bool:
         "## Qualification",
         "",
         "Only qualified standard release loads are candidates for headline timing on this platform. Requalify after changing the data, build or host. Keep samples and logs private.",
+        "Foreign-key results cover synthetic inputs only, not real extracts.",
         "",
         "| Tool | Profile | Workload | Eligibility | Exceptions (run: outcome) |",
         "|---|---|---|---|---|",

@@ -577,6 +577,58 @@ def _tracks(
             evidence.note(f"{name}.order", "unsupported", "No ordering column")
 
 
+def _known_paths() -> set[str]:
+    """XML paths covered by the projections, with nested tracks treated like top-level tracks."""
+    paths = {
+        "genres/genre",
+        "styles/style",
+        "formats/format/descriptions/description",
+        "tracklist/track/sub_tracks",
+    }
+    for prefix, columns in [("", _RELEASE), ("tracklist/track/", _TRACK)]:
+        paths.update(prefix + column.source for column in columns)
+    for _, path, _, _, columns in _COLLECTIONS:
+        paths.update(f"{path}/{column.source}" for column in columns)
+    for prefix, credits in [("", _CREDITS), ("tracklist/track/", _TRACK_CREDITS)]:
+        for container, _, columns, _ in credits:
+            paths.update(
+                f"{prefix}{container}/artist/{column.source}" for column in columns
+            )
+    return {parent for path in paths for parent in _prefixes(path)}
+
+
+def _prefixes(path: str) -> Iterator[str]:
+    while path:
+        yield path
+        path = path.rpartition("/")[0]
+
+
+_KNOWN = _known_paths()
+
+
+def _unverified(records: list[Element], evidence: Evidence) -> None:
+    unknown = set()
+    stack = [("", record) for record in records]
+    while stack:
+        prefix, elem = stack.pop()
+        for attr in elem.attrib:
+            path = f"{prefix}@{attr}"
+            if path not in _KNOWN:
+                unknown.add(path)
+        for child in elem:
+            path = prefix + child.tag
+            if path == "tracklist/track/sub_tracks/track":
+                path = "tracklist/track"
+            if path in _KNOWN:
+                stack.append((path + "/", child))
+            else:
+                unknown.add(path)
+    for path in sorted(unknown):
+        evidence.note(
+            f"releases.unknown.{path}", "unverified", "Present in XML but not compared"
+        )
+
+
 def check(
     entity: str, records: list[Element], tables: Rows, tool: str, evidence: Evidence
 ) -> None:
@@ -585,6 +637,7 @@ def check(
     if tool not in _TOOLS:
         raise ValueError(f"Unknown comparison tool: {tool}")
     xml2db = tool.startswith("xml2db-")
+    _unverified(records, evidence)
     releases = [(_number(record.get("id")), record) for record in records]
 
     root = tables.get("release" if xml2db else "releases")
