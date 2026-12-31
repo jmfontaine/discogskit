@@ -200,7 +200,9 @@ jobs:
       matrix:
         os: ${{ inputs.macos && fromJSON('["ubuntu-latest", "macos-latest"]') || fromJSON('["ubuntu-latest"]') }}
         python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
-    # Ubuntu requires Docker and GNU time. Python 3.13 also requires the Bubblewrap sandbox tests.
+    # macOS runners lack Docker and GNU time, so only Ubuntu requires them.
+    # Require Bubblewrap on Python 3.13 to catch skipped Linux sandbox tests
+    # without installing it on every Ubuntu job.
     env:
       DISCOGSKIT_REQUIRE_BWRAP: ${{ matrix.os == 'ubuntu-latest' && matrix.python-version == '3.13' && '1' || '0' }}
       DISCOGSKIT_REQUIRE_DOCKER: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}

@@ -56,7 +56,7 @@ _PUBLISH_FLAGS = (
 
 def _rid() -> str:
     system = {"Darwin": "osx", "Linux": "linux"}.get(platform.system())
-    machine = {"arm64": "arm64", "aarch64": "arm64", "x86_64": "x64"}.get(
+    machine = {"aarch64": "arm64", "arm64": "arm64", "x86_64": "x64"}.get(
         platform.machine()
     )
     rid = f"{system}-{machine}"
@@ -140,7 +140,7 @@ def build(
     """
     rid = _rid()
     url = f"https://builds.dotnet.microsoft.com/dotnet/Sdk/{_SDK_VERSION}/dotnet-sdk-{_SDK_VERSION}-{rid}.tar.gz"
-    root = Path(tempfile.mkdtemp(prefix="dotnet-", dir=env["HOME"])).resolve()
+    root = Path(tempfile.mkdtemp(dir=env["HOME"], prefix="dotnet-")).resolve()
 
     archive = root / "sdk.tar.gz"
     _download(url, _SDK_SHA512[rid], archive)
